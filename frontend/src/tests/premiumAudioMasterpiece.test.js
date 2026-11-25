@@ -190,8 +190,9 @@ describe('KEYFLOW — Complete Premium Audio System Master Upgrade Suite', () =>
       assert.ok(src.includes('SoundSystemModal'), 'WorkstationPage must import SoundSystemModal');
       assert.ok(src.includes('soundSystemOpen'), 'WorkstationPage must track soundSystemOpen state');
       assert.ok(
-        src.includes('onOpenSoundSystem={() => setSoundSystemOpen(true)}'),
-        'WorkstationPage must pass onOpenSoundSystem to toolbar'
+        src.includes('onOpenSoundSystem={handleOpenSoundSystem}') &&
+        src.includes('setSoundSystemOpen(true)'),
+        'WorkstationPage must pass memoized handleOpenSoundSystem to toolbar'
       );
       assert.ok(
         src.includes('!soundSystemOpen'),

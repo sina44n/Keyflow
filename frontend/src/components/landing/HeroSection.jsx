@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useRef, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '../common/Button';
 import {
@@ -40,16 +40,24 @@ export const HeroSection = () => {
   const [grossWpm, setGrossWpm] = useState(0);
   const [netWpm, setNetWpm] = useState(0);
   const [accuracy, setAccuracy] = useState(100);
-  const [correctStrokes, setCorrectStrokes] = useState(0);
-  const [mistakes, setMistakes] = useState(0);
-  const [backspaces, setBackspaces] = useState(0);
   const [correctedIndices, setCorrectedIndices] = useState(() => new Set());
+  const correctedIndicesRef = useRef(new Set());
   const [isCompleted, setIsCompleted] = useState(false);
   const { playClick } = useKeyboardSound();
   const [keyboardGuideOn, setKeyboardGuideOn] = useState(() => getGuidePreferences().keyboardGuide);
+  const keyboardGuideOnRef = useRef(keyboardGuideOn);
+  keyboardGuideOnRef.current = keyboardGuideOn;
   const [handGuideOn, setHandGuideOn] = useState(() => getGuidePreferences().handGuide);
+  const handGuideOnRef = useRef(handGuideOn);
+  handGuideOnRef.current = handGuideOn;
   const [lastKeystroke, setLastKeystroke] = useState(null);
   const inputRef = useRef(null);
+  const pendingKeystrokeRef = useRef(null);
+  const heroMetricsRef = useRef({ correctStrokes: 0, mistakes: 0, backspaces: 0 });
+  const inputValRef = useRef(inputVal);
+  inputValRef.current = inputVal;
+  const startTimeRef = useRef(startTime);
+  startTimeRef.current = startTime;
 
   const targetChars = useMemo(() => SAMPLE_TEXT.split(''), []);
 
@@ -58,58 +66,88 @@ export const HeroSection = () => {
     return SAMPLE_TEXT[inputVal.length];
   }, [inputVal]);
 
-  const toggleKeyboardGuide = () => {
+  const toggleKeyboardGuide = useCallback(() => {
     setKeyboardGuideOn((prev) => {
       const next = !prev;
-      saveGuidePreferences(next, handGuideOn);
+      keyboardGuideOnRef.current = next;
+      saveGuidePreferences(next, handGuideOnRef.current);
       return next;
     });
-  };
+  }, []);
 
-  const toggleHandGuide = () => {
+  const toggleHandGuide = useCallback(() => {
     setHandGuideOn((prev) => {
       const next = !prev;
-      saveGuidePreferences(keyboardGuideOn, next);
+      handGuideOnRef.current = next;
+      saveGuidePreferences(keyboardGuideOnRef.current, next);
       return next;
     });
-  };
+  }, []);
 
   const handleInputChange = (e) => {
     const val = e.target.value;
+    const prevInput = inputValRef.current;
     let addedCorrect = 0;
     let addedMistakes = 0;
 
-    if (val.length > inputVal.length) {
-      for (let i = inputVal.length; i < val.length; i++) {
+    if (val.length > prevInput.length) {
+      const newMistakeIdx = [];
+      for (let i = prevInput.length; i < val.length; i++) {
         const actualChar = val[i];
         const isError = actualChar !== SAMPLE_TEXT[i];
         if (isError) {
           addedMistakes += 1;
-          setCorrectedIndices((prev) => new Set(prev).add(i));
+          if (!correctedIndicesRef.current.has(i)) {
+            correctedIndicesRef.current.add(i);
+            newMistakeIdx.push(i);
+          }
         } else {
           addedCorrect += 1;
         }
       }
+      if (newMistakeIdx.length > 0) {
+        setCorrectedIndices((prev) => {
+          const next = new Set(prev);
+          newMistakeIdx.forEach((idx) => next.add(idx));
+          return next;
+        });
+      }
       playClick(addedMistakes > 0);
-      setLastKeystroke({ key: val[val.length - 1], code: '', id: performance.now() });
-    } else if (val.length < inputVal.length) {
-      const addedBackspaces = inputVal.length - val.length;
+      const actualChar = val[val.length - 1];
+      const strokeToSet = pendingKeystrokeRef.current &&
+        (pendingKeystrokeRef.current.key === actualChar || pendingKeystrokeRef.current.key?.toLowerCase() === actualChar?.toLowerCase())
+        ? pendingKeystrokeRef.current
+        : { key: actualChar, code: '', id: performance.now() };
+      pendingKeystrokeRef.current = null;
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(strokeToSet);
+      }
+    } else if (val.length < prevInput.length) {
+      const addedBackspaces = prevInput.length - val.length;
       playClick(false);
-      setBackspaces((b) => b + addedBackspaces);
-      setLastKeystroke({ key: 'backspace', code: 'Backspace', id: performance.now() });
+      heroMetricsRef.current.backspaces += addedBackspaces;
+      const strokeToSet = pendingKeystrokeRef.current && pendingKeystrokeRef.current.key === 'Backspace'
+        ? pendingKeystrokeRef.current
+        : { key: 'backspace', code: 'Backspace', id: performance.now() };
+      pendingKeystrokeRef.current = null;
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(strokeToSet);
+      }
     }
 
     const now = Date.now();
-    const effectiveStart = startTime || now;
-    if (!startTime && val.length > 0) {
+    const effectiveStart = startTimeRef.current || now;
+    if (!startTimeRef.current && val.length > 0) {
+      startTimeRef.current = now;
       setStartTime(now);
     }
 
-    const newCorrect = correctStrokes + addedCorrect;
-    const newMistakes = mistakes + addedMistakes;
-    if (addedCorrect > 0) setCorrectStrokes(newCorrect);
-    if (addedMistakes > 0) setMistakes(newMistakes);
+    heroMetricsRef.current.correctStrokes += addedCorrect;
+    heroMetricsRef.current.mistakes += addedMistakes;
+    const newCorrect = heroMetricsRef.current.correctStrokes;
+    const newMistakes = heroMetricsRef.current.mistakes;
 
+    inputValRef.current = val;
     setInputVal(val);
 
     const totalValid = newCorrect + newMistakes;
@@ -136,18 +174,20 @@ export const HeroSection = () => {
   };
 
   const handleReset = () => {
+    inputValRef.current = '';
     setInputVal('');
+    startTimeRef.current = null;
     setStartTime(null);
     setWpm(0);
     setGrossWpm(0);
     setNetWpm(0);
     setAccuracy(100);
-    setCorrectStrokes(0);
-    setMistakes(0);
-    setBackspaces(0);
+    heroMetricsRef.current = { correctStrokes: 0, mistakes: 0, backspaces: 0 };
+    correctedIndicesRef.current = new Set();
     setCorrectedIndices(new Set());
     setIsCompleted(false);
     setLastKeystroke(null);
+    pendingKeystrokeRef.current = null;
     if (inputRef.current) inputRef.current.focus();
   };
 
@@ -156,7 +196,11 @@ export const HeroSection = () => {
     inputRef,
     isActive: !isCompleted,
     disabled: isCompleted,
-    onKeystroke: (k) => setLastKeystroke(k),
+    onKeystroke: (k) => {
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(k);
+      }
+    },
     onDirectInput: (val) => handleInputChange({ target: { value: val } }),
   });
 
@@ -308,9 +352,9 @@ export const HeroSection = () => {
                   value={inputVal}
                   onChange={handleInputChange}
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') return;
-                    if (e.key === 'Tab') return;
-                    setLastKeystroke({ key: e.key, code: e.code, id: performance.now() });
+                    if (e.key === 'Escape' || e.key === 'Tab') return;
+                    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) return;
+                    pendingKeystrokeRef.current = { key: e.key, code: e.code, id: performance.now() };
                   }}
                   className="absolute inset-0 opacity-0 cursor-default"
                   autoFocus

@@ -585,19 +585,20 @@ export const LessonPlayer = ({
 
   // ── Guide preferences ────────────────────────────────────────────────────
   const [keyboardGuideOn, setKeyboardGuideOn] = useState(() => getGuidePreferences().keyboardGuide);
+  const keyboardGuideOnRef = useRef(keyboardGuideOn);
+  keyboardGuideOnRef.current = keyboardGuideOn;
   const [handGuideOn, setHandGuideOn] = useState(() => getGuidePreferences().handGuide);
+  const handGuideOnRef = useRef(handGuideOn);
+  handGuideOnRef.current = handGuideOn;
 
-  // ── Typing state ─────────────────────────────────────────────────────────
+  // ── Typing state (transient per-keystroke metrics kept in refs to avoid multi-setter render churn) ──
   const [typed, setTyped] = useState('');
   const [startTime, setStartTime] = useState(null);
+  const startTimeRef = useRef(null);
+  startTimeRef.current = startTime;
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [totalStrokes, setTotalStrokes] = useState(0);
-  const [correctStrokes, setCorrectStrokes] = useState(0);
-  const [mistakes, setMistakes] = useState(0);
-  const [backspaces, setBackspaces] = useState(0);
   const [correctedIndices, setCorrectedIndices] = useState(() => new Set());
-  const [streak, setStreak] = useState(0);
-  const [maxStreak, setMaxStreak] = useState(0);
+  const correctedIndicesRef = useRef(new Set());
   const [isCompleted, setIsCompleted] = useState(false);
   const { playClick } = useKeyboardSound();
   const [completedResult, setCompletedResult] = useState(null);
@@ -607,6 +608,8 @@ export const LessonPlayer = ({
   const textTrackRef = useRef(null);
   const activeCharSpanRef = useRef(null);
   const [scrollLine, setScrollLine] = useState(0);
+  const scrollLineRef = useRef(0);
+  scrollLineRef.current = scrollLine;
   const [scrollOffsetPx, setScrollOffsetPx] = useState(0);
   const [isMultiLine, setIsMultiLine] = useState(false);
   const cachedLineHeightRef = useRef(null);
@@ -618,11 +621,19 @@ export const LessonPlayer = ({
   const timerRef = useRef(null);
   const completionFiredRef = useRef(false);
   const streakRef = useRef(0);
+  const lessonMetricsRef = useRef({
+    totalStrokes: 0,
+    correctStrokes: 0,
+    mistakes: 0,
+    backspaces: 0,
+    streak: 0,
+    maxStreak: 0,
+  });
   const charStatsRef = useRef({});
   const lastKeystrokeTimeRef = useRef(null);
   const typedRef = useRef(typed);
   typedRef.current = typed;
-  const lastKeyDownPerfRef = useRef(0);
+  const pendingKeystrokeRef = useRef(null);
 
   // Authoritative active typing duration tracking (excludes idle periods & tab blur)
   const totalActiveMsRef = useRef(0);
@@ -637,42 +648,51 @@ export const LessonPlayer = ({
     return targetText[typed.length];
   }, [typed.length, targetText]);
 
-  const totalValidStrokes = (correctStrokes + mistakes) > 0 ? (correctStrokes + mistakes) : (totalStrokes || 0);
+  const metricsSnap = lessonMetricsRef.current;
+  const totalValidStrokes = (metricsSnap.correctStrokes + metricsSnap.mistakes) > 0
+    ? (metricsSnap.correctStrokes + metricsSnap.mistakes)
+    : (metricsSnap.totalStrokes || 0);
   const currentWpm = startTime && elapsedSeconds >= 0.5 ? calculateGrossWpm(totalValidStrokes, elapsedSeconds) : 0;
   // Live Raw Keystroke Accuracy: Correct Entries / (Correct Entries + Incorrect Entries) * 100
   // Backspace does NOT reset or erase mistakes from this calculation!
-  const currentAccuracy = (correctStrokes + mistakes) > 0
-    ? calculateRawAccuracy(correctStrokes, mistakes)
+  const currentAccuracy = (metricsSnap.correctStrokes + metricsSnap.mistakes) > 0
+    ? calculateRawAccuracy(metricsSnap.correctStrokes, metricsSnap.mistakes)
     : 100;
+  const currentStreak = metricsSnap.streak;
   const progressPercent = targetText ? Math.min(100, Math.round((typed.length / targetText.length) * 100)) : 0;
 
   const timeDisplay = `${String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:${String(elapsedSeconds % 60).padStart(2, '0')}`;
 
   // ── Reset ────────────────────────────────────────────────────────────────
   const handleReset = useCallback(() => {
+    typedRef.current = '';
     setTyped('');
     setStartTime(null);
+    startTimeRef.current = null;
     setElapsedSeconds(0);
-    setTotalStrokes(0);
-    setCorrectStrokes(0);
-    setMistakes(0);
-    setBackspaces(0);
+    lessonMetricsRef.current = {
+      totalStrokes: 0,
+      correctStrokes: 0,
+      mistakes: 0,
+      backspaces: 0,
+      streak: 0,
+      maxStreak: 0,
+    };
+    correctedIndicesRef.current = new Set();
     setCorrectedIndices(new Set());
-    setStreak(0);
-    setMaxStreak(0);
     streakRef.current = 0;
     charStatsRef.current = {};
     lastKeystrokeTimeRef.current = null;
     setIsCompleted(false);
     setCompletedResult(null);
     setLastKeystroke(null);
+    pendingKeystrokeRef.current = null;
     setScrollLine(0);
     setScrollOffsetPx(0);
     cachedLineHeightRef.current = null;
     cachedBaseOffsetTopRef.current = null;
     lastActiveOffsetTopRef.current = null;
     lastActiveRowRef.current = null;
-    lastKeyDownPerfRef.current = 0;
     totalActiveMsRef.current = 0;
     runningSegmentStartRef.current = null;
     lastTypingActionRef.current = null;
@@ -690,7 +710,11 @@ export const LessonPlayer = ({
     inputRef,
     isActive: !isCompleted && !completedResult,
     disabled: isCompleted || Boolean(completedResult),
-    onKeystroke: (k) => setLastKeystroke(k),
+    onKeystroke: (k) => {
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(k);
+      }
+    },
     onDirectInput: (val) => handleInputChange({ target: { value: val } }),
   });
 
@@ -787,7 +811,7 @@ export const LessonPlayer = ({
     const handleResize = () => {
       measureVisualLines();
       if (cachedLineHeightRef.current) {
-        setScrollOffsetPx(scrollLine * cachedLineHeightRef.current);
+        setScrollOffsetPx(scrollLineRef.current * cachedLineHeightRef.current);
       }
     };
 
@@ -796,7 +820,7 @@ export const LessonPlayer = ({
       if (resizeObserver) resizeObserver.disconnect();
       window.removeEventListener('resize', handleResize);
     };
-  }, [targetText, measureVisualLines, scrollLine]);
+  }, [targetText, measureVisualLines]);
 
   // ── Precision 4-Line Rendered-Line Auto-Scrolling (Workstation Reused) ────
   // Viewport strictly displays exactly 4 visual lines when text exceeds 4 lines.
@@ -868,7 +892,7 @@ export const LessonPlayer = ({
     }
   }, [typed.length, isCompleted, scrollLine, scrollOffsetPx, isMultiLine]);
 
-  // ── Input handler ────────────────────────────────────────────────────────
+  // ── Input handler (batched via refs to avoid double-render on keydown + per-keystroke closure recreation) ──
   const handleInputKeyDown = useCallback((e) => {
     if (isCompleted) return;
     if (e.key === 'Escape') return;
@@ -879,48 +903,60 @@ export const LessonPlayer = ({
         return;
       }
     }
-    lastKeyDownPerfRef.current = performance.now();
-    setLastKeystroke({ key: e.key, code: e.code, id: lastKeyDownPerfRef.current });
+    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) {
+      return;
+    }
+    pendingKeystrokeRef.current = { key: e.key, code: e.code, id: performance.now() };
   }, [isCompleted, targetText]);
 
   const handleInputChange = useCallback((e) => {
-    if (isCompleted || !targetText) return;
+    if (isCompleted || completionFiredRef.current || !targetText) return;
     const value = e.target.value;
+    const currentTyped = typedRef.current;
     const now = Date.now();
 
-    if (!startTime && value.length > 0) {
+    if (!startTimeRef.current && value.length > 0) {
+      startTimeRef.current = now;
       setStartTime(now);
       runningSegmentStartRef.current = now;
       lastTypingActionRef.current = now;
       lastKeystrokeTimeRef.current = performance.now();
       charStatsRef.current = {};
-    } else if (startTime && !runningSegmentStartRef.current && value.length > 0) {
+    } else if (startTimeRef.current && !runningSegmentStartRef.current && value.length > 0) {
       runningSegmentStartRef.current = now;
       lastTypingActionRef.current = now;
     } else {
       lastTypingActionRef.current = now;
     }
 
-    if (value.length < typed.length) {
+    if (value.length < currentTyped.length) {
       // Backspace pressed: removes character, does NOT clear previous mistakes or alter error count
+      const count = currentTyped.length - value.length;
+      typedRef.current = value;
       setTyped(value);
       playClick(false);
       lastKeystrokeTimeRef.current = performance.now();
       streakRef.current = 0;
-      setStreak(0);
-      setBackspaces(prev => prev + (typed.length - value.length));
-      setLastKeystroke({ key: 'backspace', code: 'Backspace', id: performance.now() });
+      lessonMetricsRef.current.streak = 0;
+      lessonMetricsRef.current.backspaces += count;
+      const strokeToSet = pendingKeystrokeRef.current && pendingKeystrokeRef.current.key === 'Backspace'
+        ? pendingKeystrokeRef.current
+        : { key: 'backspace', code: 'Backspace', id: performance.now() };
+      pendingKeystrokeRef.current = null;
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(strokeToSet);
+      }
       return;
     }
 
-    let runningCorrectStrokes = correctStrokes;
-    let runningMistakes = mistakes;
+    let runningCorrectStrokes = lessonMetricsRef.current.correctStrokes;
+    let runningMistakes = lessonMetricsRef.current.mistakes;
     let addedStrokes = 0;
     let lastKey = '';
     const newMistakeIndices = [];
-    const isBulkInput = (value.length - typed.length) > 2;
+    const isBulkInput = (value.length - currentTyped.length) > 2;
 
-    for (let i = typed.length; i < value.length; i++) {
+    for (let i = currentTyped.length; i < value.length; i++) {
       const char = value[i];
       const expected = targetText[i];
       const isMatch = char === expected;
@@ -959,12 +995,15 @@ export const LessonPlayer = ({
         cEntry.incorrect += 1;
         streakRef.current = 0;
         runningMistakes += 1;
-        newMistakeIndices.push(i);
+        if (!correctedIndicesRef.current.has(i)) {
+          correctedIndicesRef.current.add(i);
+          newMistakeIndices.push(i);
+        }
         if (!isBulkInput) playClick(true);
       }
     }
     if (isBulkInput && addedStrokes > 0) {
-      playClick(runningMistakes > mistakes);
+      playClick(runningMistakes > lessonMetricsRef.current.mistakes);
     }
 
     if (newMistakeIndices.length > 0) {
@@ -976,15 +1015,22 @@ export const LessonPlayer = ({
     }
 
     const currentStreakVal = streakRef.current;
-    setStreak(currentStreakVal);
-    setMaxStreak(prev => Math.max(prev, currentStreakVal));
-    setTotalStrokes(prev => prev + addedStrokes);
-    setCorrectStrokes(runningCorrectStrokes);
-    setMistakes(runningMistakes);
+    lessonMetricsRef.current.streak = currentStreakVal;
+    lessonMetricsRef.current.maxStreak = Math.max(lessonMetricsRef.current.maxStreak, currentStreakVal);
+    lessonMetricsRef.current.totalStrokes += addedStrokes;
+    lessonMetricsRef.current.correctStrokes = runningCorrectStrokes;
+    lessonMetricsRef.current.mistakes = runningMistakes;
 
+    typedRef.current = value;
     setTyped(value);
-    if (performance.now() - lastKeyDownPerfRef.current > 30) {
-      setLastKeystroke({ key: lastKey, code: '', id: performance.now() });
+
+    const strokeToSet = pendingKeystrokeRef.current &&
+      (pendingKeystrokeRef.current.key === lastKey || pendingKeystrokeRef.current.key?.toLowerCase() === lastKey?.toLowerCase())
+      ? pendingKeystrokeRef.current
+      : (addedStrokes > 0 ? { key: lastKey, code: '', id: performance.now() } : null);
+    pendingKeystrokeRef.current = null;
+    if (strokeToSet && (keyboardGuideOnRef.current || handGuideOnRef.current)) {
+      setLastKeystroke(strokeToSet);
     }
 
     // Completion check
@@ -998,7 +1044,7 @@ export const LessonPlayer = ({
         runningSegmentStartRef.current = null;
       }
       const finalDuration = Math.max(1, Math.round(totalActiveMsRef.current / 1000));
-      const finalStrokes = totalStrokes + addedStrokes;
+      const finalStrokes = lessonMetricsRef.current.totalStrokes;
       const finalCorrectStrokes = runningCorrectStrokes;
       const finalMistakes = runningMistakes;
       const finalTotalValid = (finalCorrectStrokes + finalMistakes) > 0 ? (finalCorrectStrokes + finalMistakes) : (finalStrokes || countCorrectChars(value, targetText));
@@ -1022,7 +1068,7 @@ export const LessonPlayer = ({
         duration: finalDuration,
         stars: finalStars,
         passed,
-        maxStreak: Math.max(maxStreak, currentStreakVal),
+        maxStreak: lessonMetricsRef.current.maxStreak,
         totalStrokes: finalStrokes,
         totalKeystrokes: finalTotalValid,
         correctStrokes: finalCorrectStrokes,
@@ -1131,7 +1177,7 @@ export const LessonPlayer = ({
           mistakes: finalMistakes,
           correctedMistakes: Math.max(0, finalMistakes - remainingErrors),
           remainingErrors,
-          backspaces,
+          backspaces: lessonMetricsRef.current.backspaces,
           status: passed ? 'passed' : 'failed',
           sessionType: 'lesson',
           mode: 'lesson',
@@ -1182,24 +1228,26 @@ export const LessonPlayer = ({
         } catch { /* storage fallback */ }
       }
     }
-  }, [isCompleted, targetText, typed, startTime, totalStrokes, correctStrokes, mistakes, backspaces, maxStreak, playClick, lesson]);
+  }, [isCompleted, targetText, playClick, lesson]);
 
-  // ── Guide toggles ────────────────────────────────────────────────────────
+  // ── Guide toggles (stable callbacks via refs) ─────────────────────────────
   const toggleKeyboardGuide = useCallback(() => {
     setKeyboardGuideOn(prev => {
       const next = !prev;
-      saveGuidePreferences(next, handGuideOn);
+      keyboardGuideOnRef.current = next;
+      saveGuidePreferences(next, handGuideOnRef.current);
       return next;
     });
-  }, [handGuideOn]);
+  }, []);
 
   const toggleHandGuide = useCallback(() => {
     setHandGuideOn(prev => {
       const next = !prev;
-      saveGuidePreferences(keyboardGuideOn, next);
+      handGuideOnRef.current = next;
+      saveGuidePreferences(keyboardGuideOnRef.current, next);
       return next;
     });
-  }, [keyboardGuideOn]);
+  }, []);
 
   // ── Keyboard shortcuts ───────────────────────────────────────────────────
   useEffect(() => {
@@ -1409,7 +1457,7 @@ export const LessonPlayer = ({
         <LessonMetricStrip
           wpm={currentWpm}
           accuracy={currentAccuracy}
-          streak={streak}
+          streak={currentStreak}
           timeDisplay={timeDisplay}
           t={t}
         />

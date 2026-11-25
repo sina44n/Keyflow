@@ -22,7 +22,6 @@ import { CapsLockNotification } from '../components/common/CapsLockNotification'
 import { getGuidePreferences, saveGuidePreferences } from '../utils/lessonProgress';
 import {
   getCharacterFeedback,
-  countCorrectChars,
   countUncorrectedErrors,
   calculateGrossWpm,
   calculateNetWpm,
@@ -303,12 +302,6 @@ export const WorkstationPage = () => {
   // Mode settings
   const [mode, setMode] = useState('timed'); // 'timed' | 'words' | 'passage' | 'accuracy'
   const [timeLimit, setTimeLimit] = useState(() => config?.default_duration || 30);
-
-  useEffect(() => {
-    if (config?.default_duration && !user?.id) {
-      setTimeLimit(config.default_duration);
-    }
-  }, [config?.default_duration, user?.id]);
   const [wordLimit, setWordLimit] = useState(25);
   const [selectedPassageIndex, setSelectedPassageIndex] = useState(0);
 
@@ -339,6 +332,8 @@ export const WorkstationPage = () => {
       return false;
     }
   });
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
   const [showGuidesInSwitch, setShowGuidesInSwitch] = useState(false);
 
   // Independent Page Sessions (Page A: Standard mode, Page B: Switch mode)
@@ -360,17 +355,37 @@ export const WorkstationPage = () => {
     });
   }
 
-  // Guide toggles (independent)
+  // Guide toggles (independent) — refs ensure stable callbacks without defeating WorkstationToolbar memoization
   const [keyboardGuideOn, setKeyboardGuideOn] = useState(() => getGuidePreferences().keyboardGuide);
+  const keyboardGuideOnRef = useRef(keyboardGuideOn);
+  keyboardGuideOnRef.current = keyboardGuideOn;
   const [handGuideOn, setHandGuideOn] = useState(() => getGuidePreferences().handGuide);
+  const handGuideOnRef = useRef(handGuideOn);
+  handGuideOnRef.current = handGuideOn;
   const { playClick } = useKeyboardSound();
 
-  // Hydrate user workstation preferences from backend if authenticated
+  // Typing session core state (transient counters stay in sessionTrackerRef to prevent per-keystroke state bloat)
+  const [typed, setTyped] = useState('');
+  const typedRef = useRef('');
+  typedRef.current = typed;
+  const [startTime, setStartTime] = useState(null);
+  const startTimeRef = useRef(null);
+  startTimeRef.current = startTime;
+
   useEffect(() => {
-    if (user?.preferences) {
+    if (config?.default_duration && !user?.id && !startTimeRef.current && typedRef.current.length === 0) {
+      setTimeLimit(config.default_duration);
+      setRemainingTime(config.default_duration);
+    }
+  }, [config?.default_duration, user?.id]);
+
+  // Hydrate user workstation preferences from backend only while session is idle
+  useEffect(() => {
+    if (user?.preferences && !startTimeRef.current && typedRef.current.length === 0) {
       const p = user.preferences;
       if (p.preferred_duration && TIME_OPTIONS.includes(p.preferred_duration)) {
         setTimeLimit(p.preferred_duration);
+        setRemainingTime(p.preferred_duration);
       }
       if (p.preferred_word_count && WORD_OPTIONS.includes(p.preferred_word_count)) {
         setWordLimit(p.preferred_word_count);
@@ -387,40 +402,40 @@ export const WorkstationPage = () => {
     }
   }, [user]);
 
-  // Synchronous guide toggles with persistence & account sync
-  const toggleKeyboardGuide = () => {
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  // Synchronous stable guide toggles (eliminates per-keystroke WorkstationToolbar prop identity churn)
+  const toggleKeyboardGuide = useCallback(() => {
     setKeyboardGuideOn((prev) => {
       const next = !prev;
-      saveGuidePreferences(next, handGuideOn);
-      if (user?.id) {
+      keyboardGuideOnRef.current = next;
+      saveGuidePreferences(next, handGuideOnRef.current);
+      if (userRef.current?.id) {
         profileAPI.updatePreferences({ keyboard_visual_enabled: next }).catch(() => {});
       }
       return next;
     });
-    if (focusMode) {
+    if (focusModeRef.current) {
       setShowGuidesInSwitch(true);
     }
-  };
+  }, []);
 
-  const toggleHandGuide = () => {
+  const toggleHandGuide = useCallback(() => {
     setHandGuideOn((prev) => {
       const next = !prev;
-      saveGuidePreferences(keyboardGuideOn, next);
-      if (user?.id) {
+      handGuideOnRef.current = next;
+      saveGuidePreferences(keyboardGuideOnRef.current, next);
+      if (userRef.current?.id) {
         profileAPI.updatePreferences({ hand_guide_enabled: next }).catch(() => {});
       }
       return next;
     });
-    if (focusMode) {
+    if (focusModeRef.current) {
       setShowGuidesInSwitch(true);
     }
-  };
+  }, []);
 
-  // Typing session state
-  const [typed, setTyped] = useState('');
-  const typedRef = useRef('');
-  typedRef.current = typed;
-  const [startTime, setStartTime] = useState(null);
   const [isPaused, setIsPaused] = useState(false);
   const isPausedRef = useRef(false);
   isPausedRef.current = isPaused;
@@ -450,10 +465,6 @@ export const WorkstationPage = () => {
     }
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, [focusMode]);
-  const [mistakes, setMistakes] = useState(0);
-  const [correctKeystrokes, setCorrectKeystrokes] = useState(0);
-  const [backspaces, setBackspaces] = useState(0);
-  const [errorHistory, setErrorHistory] = useState([]);
   const [correctedIndices, setCorrectedIndices] = useState(() => new Set());
   // Persistent session recovery across page reload
   const [isCompleted, setIsCompleted] = useState(() => {
@@ -697,7 +708,11 @@ export const WorkstationPage = () => {
     inputRef,
     isActive: isTypingActive,
     disabled: !isTypingActive,
-    onKeystroke: (k) => setLastKeystroke(k),
+    onKeystroke: (k) => {
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(k);
+      }
+    },
     onDirectInput: (val) => handleInputChange({ target: { value: val } }),
   });
 
@@ -796,6 +811,29 @@ export const WorkstationPage = () => {
     if (user?.id) profileAPI.updatePreferences({ preferred_word_count: val }).catch(() => {});
   }, [user?.id]);
 
+  // Keep latest session parameters & settings in refs so typing callbacks and timers stay stable across keystrokes
+  const sessionSnapshotRef = useRef(null);
+  sessionSnapshotRef.current = {
+    mode,
+    timeLimit,
+    wordLimit,
+    selectedPassageIndex,
+    customPrompt,
+    originalSourcePassage,
+    activeSavedPassageId,
+    customGenerationMode,
+    startTime,
+    elapsedSeconds,
+    remainingTime,
+    correctedIndices,
+    isCompleted,
+    sessionResults,
+    wpmGoal,
+    activeCompetition,
+    competitionParticipantId,
+    competitionParticipantToken,
+  };
+
   const handleToggleFocusMode = useCallback(() => {
     // 1. Pause active timer and clear inactivity timer if running on current departing page
     if (timerRef.current) {
@@ -815,33 +853,36 @@ export const WorkstationPage = () => {
     const departingRef = focusMode ? pageBSessionRef : pageASessionRef;
     const arrivingRef = focusMode ? pageASessionRef : pageBSessionRef;
     const nextFocusMode = !focusMode;
+    const snap = sessionSnapshotRef.current;
+    const tracker = sessionTrackerRef.current;
+    const { startTime, isCompleted } = snap;
 
     // 2. Snapshot current active session into departing page ref
     departingRef.current = {
-      mode,
-      timeLimit,
-      wordLimit,
-      selectedPassageIndex,
-      customPrompt,
-      originalSourcePassage,
-      activeSavedPassageId,
-      customGenerationMode,
+      mode: snap.mode,
+      timeLimit: snap.timeLimit,
+      wordLimit: snap.wordLimit,
+      selectedPassageIndex: snap.selectedPassageIndex,
+      customPrompt: snap.customPrompt,
+      originalSourcePassage: snap.originalSourcePassage,
+      activeSavedPassageId: snap.activeSavedPassageId,
+      customGenerationMode: snap.customGenerationMode,
       typed: typedRef.current,
       startTime,
       isPaused: startTime && !isCompleted ? true : isPausedRef.current,
-      elapsedSeconds,
-      remainingTime,
-      mistakes,
-      correctKeystrokes,
-      backspaces,
-      errorHistory: [...errorHistory],
-      correctedIndices: new Set(correctedIndices),
-      isCompleted,
-      sessionResults,
-      wpmGoal,
+      elapsedSeconds: snap.elapsedSeconds,
+      remainingTime: snap.remainingTime,
+      mistakes: tracker.mistakes,
+      correctKeystrokes: tracker.correctKeystrokes,
+      backspaces: tracker.backspaces,
+      errorHistory: [...(tracker.errorHistory || [])],
+      correctedIndices: new Set(snap.correctedIndices),
+      isCompleted: snap.isCompleted,
+      sessionResults: snap.sessionResults,
+      wpmGoal: snap.wpmGoal,
       totalActiveMs: totalActiveMsRef.current,
       runningSegmentStart: null,
-      sessionTracker: { ...sessionTrackerRef.current },
+      sessionTracker: { ...tracker },
     };
 
     // 3. Restore arriving page session
@@ -864,16 +905,13 @@ export const WorkstationPage = () => {
     setCustomGenerationModeState(target.customGenerationMode);
     setTyped(target.typed);
     typedRef.current = target.typed;
+    startTimeRef.current = target.startTime;
     setStartTime(target.startTime);
     isPausedRef.current = target.isPaused;
     isAutoPausedRef.current = false;
     setIsPaused(target.isPaused);
     setElapsedSeconds(target.elapsedSeconds);
     setRemainingTime(target.remainingTime);
-    setMistakes(target.mistakes);
-    setCorrectKeystrokes(target.correctKeystrokes);
-    setBackspaces(target.backspaces);
-    setErrorHistory(target.errorHistory || []);
     setCorrectedIndices(new Set(target.correctedIndices || []));
     setIsCompleted(target.isCompleted);
     setSessionResults(target.sessionResults);
@@ -881,7 +919,15 @@ export const WorkstationPage = () => {
 
     totalActiveMsRef.current = target.totalActiveMs || 0;
     runningSegmentStartRef.current = null;
-    sessionTrackerRef.current = { ...target.sessionTracker };
+    sessionTrackerRef.current = {
+      ...target.sessionTracker,
+      typed: target.typed,
+      mistakes: target.sessionTracker?.mistakes ?? target.mistakes ?? 0,
+      correctKeystrokes: target.sessionTracker?.correctKeystrokes ?? target.correctKeystrokes ?? 0,
+      backspaces: target.sessionTracker?.backspaces ?? target.backspaces ?? 0,
+      errorHistory: [...(target.sessionTracker?.errorHistory ?? target.errorHistory ?? [])],
+      correctedIndices: new Set(target.sessionTracker?.correctedIndices ?? target.correctedIndices ?? []),
+    };
 
     if (inputRef.current) {
       inputRef.current.value = target.typed;
@@ -902,32 +948,7 @@ export const WorkstationPage = () => {
       syncInputCaret();
       focusInputAndSyncCaret();
     }, 20);
-  }, [
-    focusMode,
-    mode,
-    timeLimit,
-    wordLimit,
-    selectedPassageIndex,
-    customPrompt,
-    originalSourcePassage,
-    activeSavedPassageId,
-    customGenerationMode,
-    typed,
-    startTime,
-    isPaused,
-    elapsedSeconds,
-    remainingTime,
-    mistakes,
-    correctKeystrokes,
-    backspaces,
-    errorHistory,
-    correctedIndices,
-    isCompleted,
-    sessionResults,
-    wpmGoal,
-    syncInputCaret,
-    focusInputAndSyncCaret,
-  ]);
+  }, [focusMode, syncInputCaret, focusInputAndSyncCaret]);
   const handleToggleSwitchMode = handleToggleFocusMode;
 
   const handleOpenCustomStudio = useCallback(() => setCustomStudioOpen(true), []);
@@ -993,6 +1014,9 @@ export const WorkstationPage = () => {
     }
     return PRACTICE_PASSAGES[selectedPassageIndex]?.text || PRACTICE_PASSAGES[0].text;
   }, [mode, wordLimit, selectedPassageIndex, customPrompt, originalSourcePassage, activeCompetition, timeLimit, activeSavedPassageId]);
+
+  const currentTargetTextRef = useRef(currentTargetText);
+  currentTargetTextRef.current = currentTargetText;
 
   // Memoize character array to avoid re-splitting long passages on every keystroke
   const targetChars = useMemo(() => currentTargetText.split(''), [currentTargetText]);
@@ -1197,31 +1221,24 @@ export const WorkstationPage = () => {
     return currentTargetText[typed.length];
   }, [typed, currentTargetText]);
 
-  // Live metrics calculations
-  const correctChars = useMemo(() => {
-    return countCorrectChars(typed, currentTargetText);
-  }, [typed, currentTargetText]);
-
-  const totalKeystrokesTyped = correctKeystrokes + mistakes;
-  const activeElapsedMs = startTime && !isPaused ? getActiveElapsedMs() : (elapsedSeconds * 1000);
+  // Live metrics calculations (computed directly from sessionTrackerRef without redundant per-keystroke React state)
+  const trackerCorrectKeystrokes = sessionTrackerRef.current.correctKeystrokes;
+  const trackerMistakes = sessionTrackerRef.current.mistakes;
+  const totalKeystrokesTyped = trackerCorrectKeystrokes + trackerMistakes;
+  const activeElapsedMs = !focusMode && startTime && !isPaused ? getActiveElapsedMs() : (elapsedSeconds * 1000);
   const activeElapsedSec = activeElapsedMs / 1000;
   // During first 500ms, prevent wild mathematical spikes from single keystrokes
-  const liveGrossWpm = startTime && activeElapsedSec >= 0.5
+  const liveWpm = !focusMode && startTime && activeElapsedSec >= 0.5
     ? calculateGrossWpm(totalKeystrokesTyped, activeElapsedSec)
     : 0;
-  const liveUncorrected = countUncorrectedErrors(typed, currentTargetText);
-  const liveNetWpm = startTime && activeElapsedSec >= 0.5
-    ? calculateNetWpm(liveGrossWpm, liveUncorrected, activeElapsedSec)
-    : 0;
-  const liveWpm = liveGrossWpm;
   // Live Raw Keystroke Accuracy: Correct Entries / (Correct Entries + Incorrect Entries) * 100
   // Backspace does NOT reset or erase mistakes from this calculation!
   const liveAccuracy =
-    totalKeystrokesTyped > 0
-      ? calculateRawAccuracy(correctKeystrokes, mistakes)
+    !focusMode && totalKeystrokesTyped > 0
+      ? calculateRawAccuracy(trackerCorrectKeystrokes, trackerMistakes)
       : 100;
 
-  // Complete session handler
+  // Complete session handler (ref-backed so 250ms timer interval never recreates per keystroke)
   const handleCompleteSession = useCallback(
     (duration, synchronousTracker = null) => {
       // Prevent duplicate finalization
@@ -1249,23 +1266,26 @@ export const WorkstationPage = () => {
         timerRef.current = null;
       }
 
+      const snap = sessionSnapshotRef.current;
+      const targetTextSnapshot = currentTargetTextRef.current;
+      const currentUser = userRef.current;
       const tracker = synchronousTracker || sessionTrackerRef.current;
-      const finalTyped = tracker.typed ?? typed;
-      const finalCorrect = tracker.correctKeystrokes ?? correctKeystrokes;
-      const finalMistakes = tracker.mistakes ?? mistakes;
-      const finalBackspaces = tracker.backspaces ?? backspaces;
-      const finalErrors = [...(tracker.errorHistory || errorHistory)];
+      const finalTyped = tracker.typed ?? typedRef.current;
+      const finalCorrect = tracker.correctKeystrokes ?? 0;
+      const finalMistakes = tracker.mistakes ?? 0;
+      const finalBackspaces = tracker.backspaces ?? 0;
+      const finalErrors = [...(tracker.errorHistory || [])];
 
       const finalElapsedMs = totalActiveMsRef.current;
       const testDurationSec = Math.max(1, Math.round(duration || (finalElapsedMs / 1000) || 1));
       const totalValidEntries = finalCorrect + finalMistakes;
 
       const grossWpm = calculateGrossWpm(totalValidEntries, testDurationSec);
-      const remainingErrors = countUncorrectedErrors(finalTyped, currentTargetText);
+      const remainingErrors = countUncorrectedErrors(finalTyped, targetTextSnapshot);
       const correctedMistakes = Math.max(0, finalMistakes - remainingErrors);
       const netWpm = calculateNetWpm(grossWpm, remainingErrors, testDurationSec);
       const rawAccuracy = calculateRawAccuracy(finalCorrect, finalMistakes);
-      const finalTextAccuracy = calculateFinalTextAccuracy(finalTyped, currentTargetText);
+      const finalTextAccuracy = calculateFinalTextAccuracy(finalTyped, targetTextSnapshot);
 
       let tier = 'Typist';
       if (grossWpm >= 100) tier = 'Godspeed';
@@ -1286,34 +1306,34 @@ export const WorkstationPage = () => {
 
       const wpmSeries = finalTimeline.map((pt) => pt.wpm);
       const consistency = calculateConsistency(wpmSeries);
-      const extraChars = Math.max(0, finalTyped.length - currentTargetText.length);
-      const missedChars = Math.max(0, currentTargetText.length - finalTyped.length);
+      const extraChars = Math.max(0, finalTyped.length - targetTextSnapshot.length);
+      const missedChars = Math.max(0, targetTextSnapshot.length - finalTyped.length);
 
       const canonicalSessionId = tracker.sessionId || `sess_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
       const results = createAuthoritativeSessionResult({
         sessionId: canonicalSessionId,
-        userId: user?.id || null,
-        testMode: activeCompetition ? 'competition' : customPrompt ? 'custom' : mode,
-        targetText: currentTargetText,
+        userId: currentUser?.id || null,
+        testMode: snap.activeCompetition ? 'competition' : snap.customPrompt ? 'custom' : snap.mode,
+        targetText: targetTextSnapshot,
         typed: finalTyped,
         durationSeconds: testDurationSec,
         correctKeystrokes: finalCorrect,
         mistakes: finalMistakes,
         backspaces: finalBackspaces,
-        startedAt: tracker.startedAt || startTime || (Date.now() - finalElapsedMs),
+        startedAt: tracker.startedAt || snap.startTime || (Date.now() - finalElapsedMs),
         completedAt: Date.now(),
-        wpmGoal,
+        wpmGoal: snap.wpmGoal,
         errorHistory: finalErrors,
         timeline: finalTimeline,
         customFields: {
           consistency,
-          timeLimit,
-          wordLimit,
+          timeLimit: snap.timeLimit,
+          wordLimit: snap.wordLimit,
           tier,
-          isCompetition: Boolean(activeCompetition),
-          competitionCode: activeCompetition?.competition?.code || null,
-          accuracyTargetPassed: mode === 'accuracy' ? rawAccuracy >= 98 : null,
+          isCompetition: Boolean(snap.activeCompetition),
+          competitionCode: snap.activeCompetition?.competition?.code || null,
+          accuracyTargetPassed: snap.mode === 'accuracy' ? rawAccuracy >= 98 : null,
           extraChars,
           missedChars,
         },
@@ -1323,8 +1343,8 @@ export const WorkstationPage = () => {
       try {
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('keyflow_last_session_result', JSON.stringify(results));
-          if (user?.id) {
-            localStorage.setItem(`keyflow_last_session_result_u_${user.id}`, JSON.stringify(results));
+          if (currentUser?.id) {
+            localStorage.setItem(`keyflow_last_session_result_u_${currentUser.id}`, JSON.stringify(results));
           }
         }
       } catch {}
@@ -1401,11 +1421,12 @@ export const WorkstationPage = () => {
       }
 
       // Distinguish source environment: Workstation Page A vs Workstation Page B (Focus/Switch mode)
-      const currentSource = focusMode ? 'workstation_b' : 'workstation_a';
+      const currentSource = focusModeRef.current ? 'workstation_b' : 'workstation_a';
+      const resolvedMode = snap.activeCompetition ? 'competition' : snap.customPrompt ? 'custom' : snap.mode;
 
       // Record in scientific telemetry engine
       recordTelemetrySession({
-        userId: user?.id || null,
+        userId: currentUser?.id || null,
         id: canonicalSessionId,
         sessionId: canonicalSessionId,
         source: currentSource,
@@ -1428,7 +1449,7 @@ export const WorkstationPage = () => {
         remainingErrors,
         backspaces: finalBackspaces,
         status: rawAccuracy >= 70 ? 'passed' : 'failed',
-        sessionType: activeCompetition ? 'competition' : customPrompt ? 'custom' : mode,
+        sessionType: resolvedMode,
         typedText: finalTyped,
         characterStats: finalCharacterStats,
         fingerStats: finalFingerStats,
@@ -1438,7 +1459,7 @@ export const WorkstationPage = () => {
       practiceAPI
         .recordSession({
           session_id: canonicalSessionId,
-          session_type: activeCompetition ? 'competition' : customPrompt ? 'custom' : mode,
+          session_type: resolvedMode,
           source: currentSource,
           source_environment: currentSource,
           duration_seconds: testDurationSec,
@@ -1451,13 +1472,18 @@ export const WorkstationPage = () => {
           error_count: remainingErrors,
           character_stats: {
             ...finalCharacterStats,
-            _meta: { source: currentSource, mode: activeCompetition ? 'competition' : customPrompt ? 'custom' : mode },
+            _meta: { source: currentSource, mode: resolvedMode },
           },
           finger_stats: finalFingerStats,
         })
         .catch(() => {});
 
       // If active competition, submit genuine result to competition lobby & automatically navigate to results page
+      const {
+        activeCompetition,
+        competitionParticipantId,
+        competitionParticipantToken,
+      } = snap;
       if (activeCompetition) {
         const compCode = activeCompetition.competition?.code || activeCompetition.code;
         const partId = competitionParticipantId || activeCompetition.participantId;
@@ -1499,8 +1525,10 @@ export const WorkstationPage = () => {
         }
       }
     },
-    [typed, mistakes, correctKeystrokes, backspaces, currentTargetText, mode, timeLimit, wordLimit, user, activeCompetition, competitionParticipantId, competitionParticipantToken, customPrompt, wpmGoal, errorHistory, startTime, navigate]
+    [navigate]
   );
+  const handleCompleteSessionRef = useRef(handleCompleteSession);
+  handleCompleteSessionRef.current = handleCompleteSession;
 
   // Key input handler: synchronized with typedRef to eliminate stale state closures (PHASE 7.55)
   const handleInputChange = (e) => {
@@ -1547,8 +1575,9 @@ export const WorkstationPage = () => {
       setIsToolbarVisible(false);
     }
 
-    if (!startTime && val.length > 0) {
+    if (!startTimeRef.current && val.length > 0) {
       const now = Date.now();
+      startTimeRef.current = now;
       setStartTime(now);
       totalActiveMsRef.current = 0;
       runningSegmentStartRef.current = now;
@@ -1612,10 +1641,12 @@ export const WorkstationPage = () => {
         if (isError) {
           cEntry.incorrect += 1;
           sessionTrackerRef.current.mistakes += 1;
+          const alreadyRecorded = sessionTrackerRef.current.correctedIndices.has(i);
           sessionTrackerRef.current.correctedIndices.add(i);
 
-          setMistakes((m) => m + 1);
-          setCorrectedIndices((prev) => new Set(prev).add(i));
+          if (!alreadyRecorded) {
+            setCorrectedIndices((prev) => new Set(prev).add(i));
+          }
 
           const textBefore = currentTargetText.slice(0, i);
           const lastSpace = textBefore.lastIndexOf(' ');
@@ -1636,7 +1667,6 @@ export const WorkstationPage = () => {
         } else {
           cEntry.correct += 1;
           sessionTrackerRef.current.correctKeystrokes += 1;
-          setCorrectKeystrokes((c) => c + 1);
         }
       }
       if (isBulk) {
@@ -1647,19 +1677,22 @@ export const WorkstationPage = () => {
         ? pendingKeystrokeRef.current
         : { key: actualChar, code: '', id: performance.now() };
       pendingKeystrokeRef.current = null;
-      setLastKeystroke(strokeToSet);
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(strokeToSet);
+      }
     } else if (val.length < currentTyped.length) {
       // Backspace pressed: removes character, does NOT clear previous mistakes or alter error count
       const count = currentTyped.length - val.length;
       playClick(false);
       lastKeystrokeTimeRef.current = performance.now();
       sessionTrackerRef.current.backspaces += count;
-      setBackspaces((b) => b + count);
       const strokeToSet = pendingKeystrokeRef.current && pendingKeystrokeRef.current.key === 'Backspace'
         ? pendingKeystrokeRef.current
         : { key: 'backspace', code: 'Backspace', id: performance.now() };
       pendingKeystrokeRef.current = null;
-      setLastKeystroke(strokeToSet);
+      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
+        setLastKeystroke(strokeToSet);
+      }
     }
 
     // Update last typing action and arm/reset 7-second inactivity timer
@@ -1679,13 +1712,15 @@ export const WorkstationPage = () => {
     }
   };
 
-  // Reset test
+  // Reset test (reads transient refs so callback stays stable for WorkstationToolbar memoization)
   const handleReset = useCallback(() => {
+    const snap = sessionSnapshotRef.current;
+    const currentUser = userRef.current;
     try {
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem('keyflow_last_session_result');
-        if (user?.id) {
-          localStorage.removeItem(`keyflow_last_session_result_u_${user.id}`);
+        if (currentUser?.id) {
+          localStorage.removeItem(`keyflow_last_session_result_u_${currentUser.id}`);
         }
       }
     } catch {}
@@ -1697,6 +1732,7 @@ export const WorkstationPage = () => {
 
     typedRef.current = '';
     setTyped('');
+    startTimeRef.current = null;
     setStartTime(null);
     isPausedRef.current = false;
     isAutoPausedRef.current = false;
@@ -1704,11 +1740,7 @@ export const WorkstationPage = () => {
     isToolbarVisibleRef.current = true;
     setIsToolbarVisible(true);
     setElapsedSeconds(0);
-    setRemainingTime(timeLimit);
-    setMistakes(0);
-    setCorrectKeystrokes(0);
-    setBackspaces(0);
-    setErrorHistory([]);
+    setRemainingTime(snap.timeLimit);
     setCorrectedIndices(new Set());
     setIsCompleted(false);
     setSessionResults(null);
@@ -1748,10 +1780,10 @@ export const WorkstationPage = () => {
     pacingStateRef.current = {
       baseChar: 0,
       segmentStartMs: 0,
-      activeGoal: wpmGoal,
+      activeGoal: snap.wpmGoal,
     };
     if (pacingLineRef.current) {
-      if (wpmGoal && cachedPacingSpansRef.current && cachedPacingSpansRef.current[0]) {
+      if (snap.wpmGoal && cachedPacingSpansRef.current && cachedPacingSpansRef.current[0]) {
         const firstSpan = cachedPacingSpansRef.current[0];
         pacingLineRef.current.style.display = 'block';
         pacingLineRef.current.style.transform = `translate3d(${firstSpan.offsetLeft}px, ${firstSpan.offsetTop}px, 0)`;
@@ -1767,7 +1799,7 @@ export const WorkstationPage = () => {
     setTimeout(() => {
       if (inputRef.current) inputRef.current.focus();
     }, 40);
-  }, [timeLimit, user, wpmGoal]);
+  }, []);
 
   // Apply custom text from studio
   const handleApplyCustomText = ({ prompt, mode: nextMode, timeLimit: nextTime, wordLimit: nextWords, customSource, savedPassageId }) => {
@@ -1948,7 +1980,7 @@ export const WorkstationPage = () => {
     }
   }, [handleReset, user?.id]);
 
-  // Timed countdown & 1-second telemetry sampling effect
+  // Timed countdown & 1-second telemetry sampling effect (never recreated per keystroke)
   useEffect(() => {
     if (startTime && !isCompleted && !isPaused) {
       timerRef.current = setInterval(() => {
@@ -1961,8 +1993,6 @@ export const WorkstationPage = () => {
           const tracker = sessionTrackerRef.current;
           const totalValid = tracker.correctKeystrokes + tracker.mistakes;
           const currentGrossWpm = calculateGrossWpm(totalValid, elapsed);
-          const currentUncorrected = countUncorrectedErrors(tracker.typed, currentTargetText);
-          const currentNetWpm = calculateNetWpm(currentGrossWpm, currentUncorrected, elapsed);
           const pt = {
             second: elapsed,
             wpm: currentGrossWpm,
@@ -1977,7 +2007,7 @@ export const WorkstationPage = () => {
           const rem = Math.max(0, timeLimit - elapsed);
           setRemainingTime(rem);
           if (rem <= 0) {
-            handleCompleteSession(timeLimit, sessionTrackerRef.current);
+            handleCompleteSessionRef.current(timeLimit, sessionTrackerRef.current);
           }
         }
       }, 250);
@@ -1988,7 +2018,7 @@ export const WorkstationPage = () => {
         timerRef.current = null;
       }
     };
-  }, [startTime, isCompleted, isPaused, mode, timeLimit, handleCompleteSession, currentTargetText, getActiveElapsedSeconds]);
+  }, [startTime, isCompleted, isPaused, mode, timeLimit, getActiveElapsedSeconds]);
 
   // Clean up all active intervals and inactivity timers on unmount
   useEffect(() => {
@@ -2066,12 +2096,12 @@ export const WorkstationPage = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleReset, focusMode, handleTogglePause]);
+  }, [handleReset, focusMode, handleTogglePause, handleToggleFocusMode]);
 
   // Prevent accidental tab closure (e.g. hitting Ctrl+W during fast typing) while active test is running
   useEffect(() => {
     const handleBeforeUnload = (e) => {
-      if (startTime && !isCompleted && typed.length > 5) {
+      if (startTime && !isCompleted && typedRef.current.length > 5) {
         e.preventDefault();
         e.returnValue = '';
         return '';
@@ -2079,7 +2109,7 @@ export const WorkstationPage = () => {
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [startTime, isCompleted, typed.length]);
+  }, [startTime, isCompleted]);
 
   // Focus on mount or mode change (Strictly preserves completed results on reload & React StrictMode)
   const prevSettingsRef = useRef({ mode, timeLimit, wordLimit, selectedPassageIndex });
@@ -2188,7 +2218,7 @@ export const WorkstationPage = () => {
                 onOpenHistory={handleOpenHistory}
                 onOpenShortcuts={handleOpenShortcuts}
                 onOpenCompetitions={handleOpenCompetitions}
-                onOpenSoundSystem={() => setSoundSystemOpen(true)}
+                onOpenSoundSystem={handleOpenSoundSystem}
                 onOpenProfile={handleOpenProfile}
                 onResetTest={handleReset}
                 fontSize={fontSize}
@@ -2228,7 +2258,7 @@ export const WorkstationPage = () => {
                     data-testid="workstation-active-words-counter"
                     className="text-xl sm:text-2xl font-mono font-bold text-[var(--accent)] tracking-tight flex items-center gap-1.5"
                   >
-                    <span>{sessionTrackerRef.current.typed ? sessionTrackerRef.current.typed.trim().split(/\s+/).filter(Boolean).length : 0}</span>
+                    <span>{typed ? typed.trim().split(/\s+/).filter(Boolean).length : 0}</span>
                     <span className="text-sm sm:text-base text-[var(--text-muted)] font-normal">/ {wordLimit}</span>
                   </div>
                 ) : (

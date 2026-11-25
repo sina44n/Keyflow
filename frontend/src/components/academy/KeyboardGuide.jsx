@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useRef, useEffect, useCallback } from 'react';
 import { HandGuide } from './HandGuide';
 import { Hand3DGuide } from './Hand3DGuide';
 
@@ -51,19 +51,44 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
     return { targetKeyId: targetChar.toLowerCase(), needsShift: false };
   }, [targetChar]);
 
-  // Track active pressed key with physical mechanical spring recovery synchronized with finger contact
-  const [activePressedKeyId, setActivePressedKeyId] = useState(null);
+  // Ref-driven pressed keycap tracking: eliminates 2 extra 61-key SVG React re-renders (+30ms/+90ms) per keystroke
+  const activePressedKeyRef = useRef(null);
+  const keyGroupRefs = useRef({});
+  const keySkirtRefs = useRef({});
+  const highlightedKeySetRef = useRef(new Set());
+
+  const applyKeyPressVisual = useCallback((keyId, pressed) => {
+    const groupEl = keyGroupRefs.current[keyId];
+    if (groupEl) {
+      groupEl.style.transform = `translate3d(0, ${pressed ? 3.8 : 0}px, 0)`;
+      groupEl.style.transition = pressed
+        ? 'transform 45ms cubic-bezier(0.1, 0.9, 0.2, 1)'
+        : 'transform 90ms cubic-bezier(0.3, 1.2, 0.4, 1)';
+    }
+    const skirtEl = keySkirtRefs.current[keyId];
+    if (skirtEl && !highlightedKeySetRef.current.has(keyId)) {
+      skirtEl.setAttribute('filter', pressed ? 'url(#keyContactShadowPressed)' : 'url(#keyContactShadow)');
+    }
+  }, []);
 
   useEffect(() => {
-    if (!lastKeystroke) {
-      setActivePressedKeyId(null);
+    const clearPressed = () => {
+      if (activePressedKeyRef.current) {
+        const prevKey = activePressedKeyRef.current;
+        activePressedKeyRef.current = null;
+        applyKeyPressVisual(prevKey, false);
+      }
+    };
+
+    if (!isVisible) {
+      clearPressed();
       return;
     }
 
     // Strict allowlist validation: unsupported keys produce ZERO keycap press response
-    const resolved = resolveKeyToFinger(lastKeystroke, { spaceThumb });
+    const resolved = lastKeystroke ? resolveKeyToFinger(lastKeystroke, { spaceThumb }) : null;
     if (!resolved) {
-      setActivePressedKeyId(null);
+      clearPressed();
       return;
     }
 
@@ -71,19 +96,35 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
 
     // Synchronize mechanical switch downstroke with fingertip contact at ~30ms
     const contactTimer = setTimeout(() => {
-      setActivePressedKeyId(keyId);
+      if (activePressedKeyRef.current && activePressedKeyRef.current !== keyId) {
+        applyKeyPressVisual(activePressedKeyRef.current, false);
+      }
+      activePressedKeyRef.current = keyId;
+      applyKeyPressVisual(keyId, true);
     }, 30);
 
     // Release keycap as finger begins release phase at ~90ms (stroke ~135ms total)
     const releaseTimer = setTimeout(() => {
-      setActivePressedKeyId((curr) => (curr === keyId ? null : curr));
+      if (activePressedKeyRef.current === keyId) {
+        activePressedKeyRef.current = null;
+        applyKeyPressVisual(keyId, false);
+      }
     }, 90);
 
     return () => {
       clearTimeout(contactTimer);
       clearTimeout(releaseTimer);
     };
-  }, [lastKeystroke, spaceThumb]);
+  }, [lastKeystroke, spaceThumb, applyKeyPressVisual, isVisible]);
+
+  useEffect(() => {
+    highlightedKeySetRef.current.clear();
+    if (targetKeyId) highlightedKeySetRef.current.add(targetKeyId);
+    if (needsShift) {
+      highlightedKeySetRef.current.add('shift-left');
+      highlightedKeySetRef.current.add('shift-right');
+    }
+  }, [targetKeyId, needsShift]);
 
   // If both keyboard and hand guide are disabled, render nothing
   if (!isVisible && !handGuideVisible) return null;
@@ -275,7 +316,7 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
             const isTarget = k.id === targetKeyId;
             const isShiftActive =
               (k.id === 'shift-left' || k.id === 'shift-right') && needsShift;
-            const isPressed = k.id === activePressedKeyId;
+            const isPressed = k.id === activePressedKeyRef.current;
             const isHighlighted = isTarget || isShiftActive;
             const isBlackKey = k.color === 'black';
 
@@ -319,6 +360,10 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
             return (
               <g
                 key={k.id}
+                ref={(el) => {
+                  if (el) keyGroupRefs.current[k.id] = el;
+                  else delete keyGroupRefs.current[k.id];
+                }}
                 className="select-none"
                 style={{
                   transform: `translate3d(0, ${dy}px, 0)`,
@@ -329,6 +374,10 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
               >
                 {/* 3D Extruded Keycap Skirt (Side Walls & Contact Shadow) */}
                 <rect
+                  ref={(el) => {
+                    if (el) keySkirtRefs.current[k.id] = el;
+                    else delete keySkirtRefs.current[k.id];
+                  }}
                   x={k.x}
                   y={k.y + 2.5}
                   width={k.w}
