@@ -296,7 +296,7 @@ const WorkstationTextTrack = React.memo(function WorkstationTextTrack({
         ref={caretRef}
         data-testid="workstation-caret"
         data-no-transition="true"
-        className="absolute top-0 left-0 h-[2px] pointer-events-none z-10 animate-pulse"
+        className="absolute top-0 left-0 h-[2px] pointer-events-none z-10"
         style={{
           display: 'none',
           backgroundColor: 'var(--typing-caret)',
@@ -322,31 +322,28 @@ const WorkstationTextTrack = React.memo(function WorkstationTextTrack({
   );
 });
 
-// Isolated leaf bridge so KeyboardGuide/Hand3DGuide updates never re-render WorkstationPage
+// Isolated leaf bridge so KeyboardGuide/Hand3DGuide updates trigger ZERO React renders on typing
 const WorkstationGuideSection = React.memo(
   React.forwardRef(function WorkstationGuideSection({ initialTargetChar, isVisible, handGuideVisible }, ref) {
-    const [guideState, setGuideState] = useState(() => ({
-      targetChar: initialTargetChar,
-      lastKeystroke: null,
-    }));
+    const innerBridgeRef = useRef(null);
+
+    const handleBridgeReady = useCallback((api) => {
+      innerBridgeRef.current = api;
+    }, []);
 
     const sync = useCallback((targetChar, lastKeystroke = null) => {
-      setGuideState((prev) => {
-        if (prev.targetChar === targetChar && prev.lastKeystroke === lastKeystroke) {
-          return prev;
-        }
-        return { targetChar, lastKeystroke };
-      });
+      innerBridgeRef.current?.sync(targetChar, lastKeystroke);
     }, []);
 
     React.useImperativeHandle(ref, () => ({ sync }), [sync]);
 
     return (
       <KeyboardGuide
-        targetChar={guideState.targetChar ?? initialTargetChar}
-        lastKeystroke={guideState.lastKeystroke}
+        targetChar={initialTargetChar}
+        lastKeystroke={null}
         isVisible={isVisible}
         handGuideVisible={handGuideVisible}
+        onBridgeReady={handleBridgeReady}
       />
     );
   })
@@ -2549,14 +2546,14 @@ export const WorkstationPage = () => {
                     data-testid="workstation-active-timer"
                     className="text-2xl sm:text-3xl font-mono font-bold text-[var(--accent)] tracking-tight flex items-center gap-2"
                   >
-                    <span ref={switchRemainingTimeRef} />
+                    <span ref={switchRemainingTimeRef} data-no-transition="true" />
                   </div>
                 ) : mode === 'words' ? (
                   <div
                     data-testid="workstation-active-words-counter"
                     className="text-xl sm:text-2xl font-mono font-bold text-[var(--accent)] tracking-tight flex items-center gap-1.5"
                   >
-                    <span ref={switchWordCountRef} />
+                    <span ref={switchWordCountRef} data-no-transition="true" />
                     <span className="text-sm sm:text-base text-[var(--text-muted)] font-normal">/ {wordLimit}</span>
                   </div>
                 ) : (
@@ -2564,7 +2561,7 @@ export const WorkstationPage = () => {
                     data-testid="workstation-active-char-counter"
                     className="text-lg sm:text-xl font-mono font-medium text-[var(--accent)] tracking-tight flex items-center gap-1.5"
                   >
-                    <span ref={switchCharCountRef} />
+                    <span ref={switchCharCountRef} data-no-transition="true" />
                     <span className="text-sm sm:text-base text-[var(--text-muted)] font-normal">/ {currentTargetText.length}</span>
                   </div>
                 )}
@@ -2656,12 +2653,12 @@ export const WorkstationPage = () => {
                     <div className="flex items-center gap-1.5">
                       <Gauge className="w-4 h-4 text-[var(--accent)]" />
                       <span className="text-[11px] uppercase">{t('workstation.liveWpm') || 'Live WPM'}</span>
-                      <span ref={liveWpmValueRef} className="text-base font-bold text-[var(--text-primary)] font-mono" />
+                      <span ref={liveWpmValueRef} data-no-transition="true" className="text-base font-bold text-[var(--text-primary)] font-mono" />
                     </div>
                     <div className="flex items-center gap-1.5">
                       <Target className="w-4 h-4 text-[var(--ui-success)]" />
                       <span className="text-[11px] uppercase">{t('workstation.accuracy') || 'Accuracy'}</span>
-                      <span ref={liveAccValueRef} className="text-base font-bold text-[var(--text-primary)] font-mono" />
+                      <span ref={liveAccValueRef} data-no-transition="true" className="text-base font-bold text-[var(--text-primary)] font-mono" />
                     </div>
                     {/* Target Goal Selector (PHASE 5: 10 to 500 WPM in increments of 10) */}
                     <div className="flex items-center gap-1.5 pl-1 border-l border-[var(--border)]">
@@ -2707,38 +2704,39 @@ export const WorkstationPage = () => {
                     {mode === 'timed' ? (
                       <div className="flex items-center gap-1.5">
                         <Clock className="w-4 h-4 text-[var(--accent)]" />
-                        <span ref={stdRemainingTimeRef} className="text-base font-bold text-[var(--accent)] font-mono" />
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-1">
-                        <span ref={stdCharCountRef} />
-                        <span>/</span>
-                        <span>{currentTargetText.length} chars</span>
-                      </div>
-                    )}
-                  </div>
+                      <span ref={stdRemainingTimeRef} data-no-transition="true" className="text-base font-bold text-[var(--accent)] font-mono" />
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      <span ref={stdCharCountRef} data-no-transition="true" />
+                      <span>/</span>
+                      <span>{currentTargetText.length} chars</span>
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
+            )}
 
-              {/* Controlled 4-Line Typing Viewport (PHASE 7) — Smooth Line-by-Line Progression (PHASE 4) */}
-              <div
-                onClick={() => {
-                  if (isPaused) {
-                    handleResume();
-                  } else {
-                    focusInputAndSyncCaret();
-                  }
-                }}
-                className={
-                  focusMode
-                    ? "w-[calc(100vw-2rem)] sm:w-[calc(100vw-3rem)] lg:w-[calc(100vw-3in)] max-w-[calc(100vw-3in)] mx-auto flex flex-col justify-center items-start py-2 sm:py-3 transition-all cursor-text relative select-none border-0 bg-transparent shadow-none"
-                    : `p-4 sm:p-6 rounded-2xl border min-h-[160px] max-h-[180px] sm:min-h-[190px] sm:max-h-[225px] flex flex-col justify-center transition-all cursor-text relative select-none ${
-                        isCompleted ? 'opacity-85 border-[var(--border)]' : 'border-[var(--accent)] shadow-sm'
-                      }`
+            {/* Controlled 4-Line Typing Viewport (PHASE 7) — Smooth Line-by-Line Progression (PHASE 4) */}
+            <div
+              onClick={() => {
+                if (isPaused) {
+                  handleResume();
+                } else {
+                  focusInputAndSyncCaret();
                 }
-                style={focusMode ? undefined : { background: 'var(--bg-surface)' }}
-                data-testid={focusMode ? "workstation-switch-mode-text-container" : "workstation-standard-text-container"}
-              >
+              }}
+              data-typing-surface="true"
+              className={
+                focusMode
+                  ? "w-[calc(100vw-2rem)] sm:w-[calc(100vw-3rem)] lg:w-[calc(100vw-3in)] max-w-[calc(100vw-3in)] mx-auto flex flex-col justify-center items-start py-2 sm:py-3 cursor-text relative select-none border-0 bg-transparent shadow-none"
+                  : `p-4 sm:p-6 rounded-2xl border min-h-[160px] max-h-[180px] sm:min-h-[190px] sm:max-h-[225px] flex flex-col justify-center cursor-text relative select-none ${
+                      isCompleted ? 'opacity-85 border-[var(--border)]' : 'border-[var(--accent)] shadow-sm'
+                    }`
+              }
+              style={focusMode ? undefined : { background: 'var(--bg-surface)' }}
+              data-testid={focusMode ? "workstation-switch-mode-text-container" : "workstation-standard-text-container"}
+            >
                 {/* Non-intrusive PAUSED badge overlay */}
                 {isPaused && (
                   <div
@@ -2758,6 +2756,7 @@ export const WorkstationPage = () => {
                 )}
                 <div
                   ref={viewportRef}
+                  data-typing-viewport="true"
                   className={`overflow-hidden relative leading-relaxed font-mono whitespace-pre-wrap break-words w-full text-left ${
                     focusMode
                       ? fontSize === 'large'
@@ -2799,6 +2798,7 @@ export const WorkstationPage = () => {
                   {/* Moving Text Layer with GPU-accelerated translation */}
                   <div
                     ref={textTrackRef}
+                    data-scroll-track="true"
                     className="relative will-change-transform"
                     style={{
                       transform: `translate3d(0, -${scrollOffsetPx}px, 0)`,

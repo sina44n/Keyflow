@@ -1417,6 +1417,20 @@ video.decorative-video::-internal-media-controls-download-button {
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Phase 3: Instantaneous keystroke & guide rendering without 240ms transition stacking */
+.typing-char,
+[data-typing-surface],
+[data-typing-surface] *:not([data-scroll-track]):not([data-testid="workstation-caret"]):not([data-testid="academy-caret"]),
+[data-guide-surface],
+[data-guide-surface] *:not([data-key-group]) {
+  transition-property: none !important;
+  transition-duration: 0s !important;
+}
+
+[data-typing-viewport] {
+  contain: layout style;
+}
+
 /* Accessibility: Respect user motion preferences */
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
@@ -1425,6 +1439,18 @@ video.decorative-video::-internal-media-controls-download-button {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] ::before,
+[data-reduced-motion="true"] ::after,
+.reduced-motion *,
+.reduced-motion ::before,
+.reduced-motion ::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 /* ========================================================== */

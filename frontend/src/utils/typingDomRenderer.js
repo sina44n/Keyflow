@@ -288,7 +288,10 @@ export function positionCaretOverlay(
     if (caretEl.style.width !== w) {
       caretEl.style.width = w;
     }
-    caretEl.style.transform = `translate3d(${caretGeom.left}px, ${caretGeom.top + caretGeom.height - 2}px, 0)`;
+    const nextTransform = `translate3d(${caretGeom.left}px, ${caretGeom.top + caretGeom.height - 2}px, 0)`;
+    if (caretEl.style.transform !== nextTransform) {
+      caretEl.style.transform = nextTransform;
+    }
     return;
   }
 
@@ -298,5 +301,8 @@ export function positionCaretOverlay(
     caretEl.style.height = h;
   }
   const yOffset = Math.round((caretGeom.height - hNum) * 0.5);
-  caretEl.style.transform = `translate3d(${caretGeom.left - 1}px, ${caretGeom.top + yOffset}px, 0)`;
+  const nextTransform = `translate3d(${caretGeom.left - 1}px, ${caretGeom.top + yOffset}px, 0)`;
+  if (caretEl.style.transform !== nextTransform) {
+    caretEl.style.transform = nextTransform;
+  }
 }

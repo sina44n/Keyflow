@@ -51,7 +51,7 @@ import {
 
 const LESSON_WORD_BASE_CLASS = 'inline-block px-1 py-0.5 -my-0.5 rounded-md border';
 const LESSON_WORD_IDLE_CLASS = `${LESSON_WORD_BASE_CLASS} border-transparent`;
-const LESSON_WORD_ACTIVE_CLASS = `${LESSON_WORD_BASE_CLASS} border-[var(--accent,#FF1744)]/50 bg-[color-mix(in_srgb,var(--accent,#FF1744)_15%,transparent)] shadow-[0_0_16px_rgba(255,23,68,0.3)]`;
+const LESSON_WORD_ACTIVE_CLASS = `${LESSON_WORD_BASE_CLASS} border-[var(--accent,#FF1744)]/60 bg-[color-mix(in_srgb,var(--accent,#FF1744)_15%,transparent)]`;
 
 const LessonCharSpan = React.memo(function LessonCharSpan({
   index,
@@ -138,6 +138,7 @@ const LessonWord = React.memo(
     return (
       <span
         ref={bindWord}
+        data-lesson-word="true"
         className={isCurrentWord ? LESSON_WORD_ACTIVE_CLASS : LESSON_WORD_IDLE_CLASS}
       >
         {word.chars.map((char, charIdx) => {
@@ -308,6 +309,7 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
         </span>
         <span
           ref={progressTextRef}
+          data-no-transition="true"
           className="text-xs font-mono font-bold text-[var(--accent,#FF1744)]"
         />
       </div>
@@ -318,11 +320,12 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
       >
         <div
           ref={progressFillRef}
-          className="h-full rounded-full transition-all duration-150"
+          data-no-transition="true"
+          className="h-full w-full rounded-full will-change-transform"
           style={{
-            width: '0%',
+            transformOrigin: 'left center',
+            transform: 'scaleX(0)',
             background: 'var(--accent, #FF1744)',
-            boxShadow: 'none',
           }}
         />
       </div>
@@ -385,6 +388,7 @@ const LessonMetricStrip = React.memo(function LessonMetricStrip({
             </div>
             <div
               ref={stat.valueRef}
+              data-no-transition="true"
               className="text-lg sm:text-2xl md:text-3xl font-mono font-medium tracking-tight text-[var(--text-primary)]"
             />
           </div>
@@ -394,21 +398,17 @@ const LessonMetricStrip = React.memo(function LessonMetricStrip({
   );
 });
 
-// ── ISOLATED KEYBOARD + HAND GUIDE BRIDGE ────────────────────────────────────
+// ── ISOLATED KEYBOARD + HAND GUIDE BRIDGE (Zero per-keystroke React commits) ──
 const LessonKeyboardSection = React.memo(
   forwardRef(function LessonKeyboardSection({ initialTargetChar, keyboardGuideOn, handGuideOn }, ref) {
-    const [guideState, setGuideState] = useState(() => ({
-      targetChar: initialTargetChar,
-      lastKeystroke: null,
-    }));
+    const innerBridgeRef = useRef(null);
+
+    const handleBridgeReady = useCallback((api) => {
+      innerBridgeRef.current = api;
+    }, []);
 
     const sync = useCallback((targetChar, lastKeystroke = null) => {
-      setGuideState((prev) => {
-        if (prev.targetChar === targetChar && prev.lastKeystroke === lastKeystroke) {
-          return prev;
-        }
-        return { targetChar, lastKeystroke };
-      });
+      innerBridgeRef.current?.sync(targetChar, lastKeystroke);
     }, []);
 
     useImperativeHandle(ref, () => ({ sync }), [sync]);
@@ -422,10 +422,11 @@ const LessonKeyboardSection = React.memo(
             data-testid="lesson-capslock-notification"
           />
           <KeyboardGuide
-            targetChar={guideState.targetChar ?? initialTargetChar}
-            lastKeystroke={guideState.lastKeystroke}
+            targetChar={initialTargetChar}
+            lastKeystroke={null}
             isVisible={keyboardGuideOn}
             handGuideVisible={handGuideOn}
+            onBridgeReady={handleBridgeReady}
           />
         </div>
       </div>
@@ -690,8 +691,7 @@ export const LessonPlayer = ({
     if (timeMetricRef.current) timeMetricRef.current.textContent = timeStr;
     if (progressTextRef.current) progressTextRef.current.textContent = `${pct}%`;
     if (progressFillRef.current) {
-      progressFillRef.current.style.width = `${pct}%`;
-      progressFillRef.current.style.boxShadow = pct > 0 ? '0 0 10px var(--accent, #FF1744)' : 'none';
+      progressFillRef.current.style.transform = `scaleX(${Math.max(0, Math.min(1, pct / 100))})`;
     }
   }, []);
 
@@ -1631,7 +1631,8 @@ export const LessonPlayer = ({
         {/* ── SEAMLESS FLOATING PASSAGE CANVAS (Fixed-Geometry Pill + Single Compositor Caret) ── */}
         <div
           onClick={() => inputRef.current && inputRef.current.focus()}
-          className={`relative w-full cursor-text mb-8 sm:mb-10 select-none transition-all duration-150 min-h-[140px] flex ${
+          data-typing-surface="true"
+          className={`relative w-full cursor-text mb-8 sm:mb-10 select-none min-h-[140px] flex ${
             isMultiLine ? 'items-start' : 'items-center'
           } justify-start text-left`}
           role="region"
@@ -1640,6 +1641,7 @@ export const LessonPlayer = ({
           {/* Monospace floating text viewport */}
           <div
             ref={viewportRef}
+            data-typing-viewport="true"
             data-testid="academy-text-viewport"
             className={`font-mono leading-[2.2] tracking-wide break-words text-xl sm:text-2xl text-left w-full ${
               isMultiLine ? 'overflow-hidden relative' : ''
@@ -1658,6 +1660,7 @@ export const LessonPlayer = ({
             {/* Moving Text Layer with GPU-accelerated translation */}
             <div
               ref={textTrackRef}
+              data-scroll-track="true"
               data-testid="academy-text-track"
               className={isMultiLine ? 'relative will-change-transform' : 'relative'}
               style={
@@ -1676,11 +1679,10 @@ export const LessonPlayer = ({
                 ref={caretRef}
                 data-testid="academy-caret"
                 data-no-transition="true"
-                className="absolute top-0 left-0 w-[2px] rounded-full pointer-events-none z-10 animate-pulse"
+                className="absolute top-0 left-0 w-[2px] rounded-full pointer-events-none z-10"
                 style={{
                   display: 'none',
                   background: 'var(--accent, #FF1744)',
-                  boxShadow: '0 0 8px var(--accent, #FF1744)',
                   willChange: 'transform, opacity',
                 }}
                 aria-hidden="true"

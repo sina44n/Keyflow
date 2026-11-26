@@ -1,9 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
 import {
   createHandRigMesh,
   createHandAnimationController,
 } from '../../utils/hand3dRig.js';
+
+function isReducedMotionPreferred() {
+  if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    return true;
+  }
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem('keyflow_reduced_motion') === 'true';
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Hand3DGuide — Interactive WebGL 3D Articulated Human Hand Guidance for KEYFLOW.
@@ -23,6 +34,7 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
   lastKeystroke,
   isVisible = true,
   spaceThumb = 'right-thumb',
+  onBridgeReady = null,
 }) {
   const containerRef = useRef(null);
   const canvasRef = useRef(null);
@@ -35,6 +47,8 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
   const cameraRef = useRef(null);
   const animFrameRef = useRef(null);
   const isLoopRunningRef = useRef(false);
+  const spaceThumbRef = useRef(spaceThumb);
+  const lastSizeRef = useRef({ width: 0, height: 0 });
 
   // Initialize Three.js WebGL Scene
   useEffect(() => {
@@ -42,6 +56,7 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
 
     const canvas = canvasRef.current;
     if (!canvas) return;
+    let isDisposed = false;
 
     let renderer;
     try {
@@ -51,13 +66,29 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
         antialias: true,
         powerPreference: 'high-performance',
       });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       rendererRef.current = renderer;
     } catch {
       setWebGLFailed(true);
       return;
     }
+
+    const handleContextLost = (event) => {
+      event.preventDefault();
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+      isLoopRunningRef.current = false;
+    };
+    const handleContextRestored = () => {
+      if (!isDisposed && rendererRef.current && sceneRef.current && cameraRef.current) {
+        rendererRef.current.render(sceneRef.current, cameraRef.current);
+      }
+    };
+    canvas.addEventListener('webglcontextlost', handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', handleContextRestored, false);
 
     // Camera matching 900x350 keyboard coordinates
     const camera = new THREE.OrthographicCamera(-450, 450, 175, -175, 0.1, 2000);
@@ -69,22 +100,18 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
     sceneRef.current = scene;
 
     // Clean studio lighting tailored for PBR human skin rendering (strictly NO RGB / NO NEON)
-    // 1. Warm Key Light (top-right frontal) providing natural diffuse illumination and knuckle highlights
     const keyLight = new THREE.DirectionalLight(0xFFF6EE, 1.20);
     keyLight.position.set(70, 160, 320);
     scene.add(keyLight);
 
-    // 2. Soft Cool Fill Light (left ambient fill) to soften deep shadows
     const fillLight = new THREE.DirectionalLight(0xE2E8F0, 0.65);
     fillLight.position.set(-130, 80, 220);
     scene.add(fillLight);
 
-    // 3. Subtle Neutral Rim Light defining finger contours against dark mechanical chassis
     const rimLight = new THREE.DirectionalLight(0xF8FAFC, 0.35);
     rimLight.position.set(0, 260, 120);
     scene.add(rimLight);
 
-    // 4. Soft Ambient Base Light preventing shadow clipping
     const ambientLight = new THREE.AmbientLight(0xF1F5F9, 0.75);
     scene.add(ambientLight);
 
@@ -100,37 +127,55 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
 
     scene.add(handMesh);
 
+    // Measure size BEFORE initial render so frame 0 renders at exact canvas size
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      lastSizeRef.current = { width: rect.width, height: rect.height };
+      renderer.setSize(rect.width, rect.height, false);
+    }
+
     // Load high-resolution photorealistic hands texture with accurate color space
     const textureLoader = new THREE.TextureLoader();
     textureLoader.load(
       '/realistic_hands_both.png',
       (texture) => {
+        if (isDisposed || !handMesh || !handMesh.material) {
+          texture.dispose();
+          return;
+        }
         texture.colorSpace = THREE.SRGBColorSpace;
         texture.generateMipmaps = true;
         texture.minFilter = THREE.LinearMipmapLinearFilter;
-        if (handMesh && handMesh.material) {
-          handMesh.material.map = texture;
-          handMesh.material.opacity = 0.98;
-          handMesh.material.needsUpdate = true;
-          if (rendererRef.current && sceneRef.current && cameraRef.current) {
-            rendererRef.current.render(sceneRef.current, cameraRef.current);
-          }
+        handMesh.material.map = texture;
+        handMesh.material.opacity = 0.98;
+        handMesh.material.needsUpdate = true;
+        if (rendererRef.current && sceneRef.current && cameraRef.current && !document.hidden) {
+          rendererRef.current.render(sceneRef.current, cameraRef.current);
         }
       }
     );
 
-    // Initial render
+    // Initial static render at resting posture
     renderer.render(scene, camera);
 
-    // Render loop trigger function
+    function stopLoop() {
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+      isLoopRunningRef.current = false;
+    }
+
+    // Render loop trigger function (event-driven: auto-stops immediately at rest or visibility hidden)
     function startLoopIfNeeded() {
-      if (isLoopRunningRef.current) return;
+      if (isDisposed || isLoopRunningRef.current || document.hidden) return;
       isLoopRunningRef.current = true;
 
       function loop() {
         const ctrl = controllerRef.current;
-        if (!ctrl || !rendererRef.current || !sceneRef.current || !cameraRef.current) {
+        if (isDisposed || document.hidden || !ctrl || !rendererRef.current || !sceneRef.current || !cameraRef.current) {
           isLoopRunningRef.current = false;
+          animFrameRef.current = null;
           return;
         }
 
@@ -141,22 +186,39 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
           animFrameRef.current = requestAnimationFrame(loop);
         } else {
           isLoopRunningRef.current = false;
+          animFrameRef.current = null;
         }
       }
 
       animFrameRef.current = requestAnimationFrame(loop);
     }
 
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else if (controllerRef.current && controllerRef.current.getActiveCount() > 0) {
+        startLoopIfNeeded();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     // Expose startLoop to outer scope via ref
     rendererRef.current._startLoop = startLoopIfNeeded;
 
-    // Handle responsive container resizing
+    // Handle responsive container resizing without redundant re-renders
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0 && rendererRef.current) {
+        if (
+          width > 0 &&
+          height > 0 &&
+          rendererRef.current &&
+          (Math.abs(width - lastSizeRef.current.width) >= 0.5 ||
+            Math.abs(height - lastSizeRef.current.height) >= 0.5)
+        ) {
+          lastSizeRef.current = { width, height };
           rendererRef.current.setSize(width, height, false);
-          if (sceneRef.current && cameraRef.current) {
+          if (sceneRef.current && cameraRef.current && !document.hidden) {
             rendererRef.current.render(sceneRef.current, cameraRef.current);
           }
         }
@@ -167,23 +229,21 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
       resizeObserver.observe(containerRef.current);
     }
 
-    // Initial size setup
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (rect && rect.width > 0 && rect.height > 0) {
-      renderer.setSize(rect.width, rect.height, false);
-    }
-
     return () => {
-      if (animFrameRef.current) {
-        cancelAnimationFrame(animFrameRef.current);
-      }
+      isDisposed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      canvas.removeEventListener('webglcontextlost', handleContextLost, false);
+      canvas.removeEventListener('webglcontextrestored', handleContextRestored, false);
+      stopLoop();
       resizeObserver.disconnect();
 
       if (handMesh) {
         scene.remove(handMesh);
-        handMesh.geometry.dispose();
-        if (handMesh.material.map) handMesh.material.map.dispose();
-        handMesh.material.dispose();
+        if (handMesh.geometry) handMesh.geometry.dispose();
+        if (handMesh.material) {
+          if (handMesh.material.map) handMesh.material.map.dispose();
+          handMesh.material.dispose();
+        }
       }
       if (skeleton) {
         skeleton.dispose();
@@ -196,32 +256,60 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
       rendererRef.current = null;
       sceneRef.current = null;
       cameraRef.current = null;
-      isLoopRunningRef.current = false;
+      lastSizeRef.current = { width: 0, height: 0 };
     };
   }, [isVisible, webGLFailed]);
 
-  // Trigger finger animation on keystroke event
-  useEffect(() => {
-    if (!isVisible || !lastKeystroke) return;
-
-    const controller = controllerRef.current;
-    if (controller) {
-      controller.triggerKeystroke(lastKeystroke, { spaceThumb });
-      if (rendererRef.current?._startLoop && controller.getActiveCount() > 0) {
+  const triggerStroke = useCallback(
+    (stroke) => {
+      if (!controllerRef.current) return;
+      if (!stroke) {
+        controllerRef.current.resetAll();
+        if (rendererRef.current && sceneRef.current && cameraRef.current) {
+          rendererRef.current.render(sceneRef.current, cameraRef.current);
+        }
+        return;
+      }
+      if (!isVisible) return;
+      if (isReducedMotionPreferred()) return;
+      controllerRef.current.triggerKeystroke(stroke, { spaceThumb: spaceThumbRef.current });
+      if (rendererRef.current?._startLoop && controllerRef.current.getActiveCount() > 0) {
         rendererRef.current._startLoop();
       }
-    }
-  }, [lastKeystroke, isVisible, spaceThumb]);
+    },
+    [isVisible]
+  );
 
-  // Reset animations when keystroke is reset (lesson restart / retry)
-  useEffect(() => {
-    if (lastKeystroke === null && controllerRef.current) {
-      controllerRef.current.resetAll();
-      if (rendererRef.current && sceneRef.current && cameraRef.current) {
-        rendererRef.current.render(sceneRef.current, cameraRef.current);
-      }
+  const reset = useCallback(() => {
+    if (!controllerRef.current) return;
+    controllerRef.current.resetAll();
+    if (rendererRef.current && sceneRef.current && cameraRef.current) {
+      rendererRef.current.render(sceneRef.current, cameraRef.current);
     }
-  }, [lastKeystroke]);
+  }, []);
+
+  useLayoutEffect(() => {
+    spaceThumbRef.current = spaceThumb;
+  }, [spaceThumb]);
+
+  useLayoutEffect(() => {
+    if (!onBridgeReady) return undefined;
+    onBridgeReady({ triggerKeystroke: triggerStroke, reset });
+    return () => {
+      onBridgeReady(null);
+    };
+  }, [onBridgeReady, triggerStroke, reset]);
+
+  // Declarative prop compatibility when driven without imperative bridge
+  useEffect(() => {
+    if (lastKeystroke === null) {
+      reset();
+      return;
+    }
+    if (lastKeystroke) {
+      triggerStroke(lastKeystroke);
+    }
+  }, [lastKeystroke, triggerStroke, reset]);
 
   if (!isVisible) return null;
 
@@ -240,7 +328,6 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
         ref={canvasRef}
         className="w-full h-full block pointer-events-none"
         style={{
-          filter: 'drop-shadow(0 20px 40px rgba(0, 0, 0, 0.75))',
           maskImage: 'linear-gradient(to bottom, black 0%, black 72%, rgba(0,0,0,0.7) 86%, transparent 100%)',
           WebkitMaskImage: 'linear-gradient(to bottom, black 0%, black 72%, rgba(0,0,0,0.7) 86%, transparent 100%)',
         }}

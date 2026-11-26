@@ -332,7 +332,8 @@ export const HeroSection = () => {
               {/* Typing Passage Stream */}
               <div
                 onClick={() => inputRef.current && inputRef.current.focus()}
-                className="p-4 sm:p-5 rounded-xl bg-[var(--bg-main)] border border-[var(--border)] font-mono text-base sm:text-lg leading-relaxed tracking-wide select-none cursor-text min-h-[96px] relative transition-colors"
+                data-typing-surface="true"
+                className="p-4 sm:p-5 rounded-xl bg-[var(--bg-main)] border border-[var(--border)] font-mono text-base sm:text-lg leading-relaxed tracking-wide select-none cursor-text min-h-[96px] relative"
                 role="region"
                 aria-label="Live interactive typing passage"
               >
