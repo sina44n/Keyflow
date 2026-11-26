@@ -9,7 +9,7 @@
  * user backend profile with clearly defined precedence.
  */
 
-import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './locales';
 import { profileAPI } from '../utils/api';
 import { AuthContext } from '../context/AuthContext';
@@ -29,6 +29,15 @@ const STORAGE_KEY = 'keyflow_user_language';
 export const I18nProvider = ({ children }) => {
   // Safe access to auth context if rendered within AuthProvider
   const auth = useContext(AuthContext);
+  const hasAuth = Boolean(auth);
+  const hasAuthUser = Boolean(auth?.user);
+  const authUserId = auth?.user?.id ?? null;
+  const authAccountLang = auth?.user?.preferences?.language ?? null;
+  const authIsLoading = Boolean(auth?.isLoading);
+  const isAuthenticatedRef = useRef(Boolean(auth?.isAuthenticated));
+  useEffect(() => {
+    isAuthenticatedRef.current = Boolean(auth?.isAuthenticated);
+  }, [auth?.isAuthenticated]);
 
   const [language, setLanguageState] = useState(() => {
     return localStorage.getItem(STORAGE_KEY) || 'en';
@@ -51,11 +60,11 @@ export const I18nProvider = ({ children }) => {
   // Synchronize authenticated user preference on session restoration / login
   const prevUserIdRef = useRef(null);
   useEffect(() => {
-    if (!auth || auth.isLoading) return;
+    if (!hasAuth || authIsLoading) return;
 
-    if (auth.user) {
-      const currentUserId = auth.user.id;
-      const accountLang = auth.user.preferences?.language;
+    if (hasAuthUser) {
+      const currentUserId = authUserId;
+      const accountLang = authAccountLang;
 
       // On new user login or account switch, prefer account preference if valid
       if (prevUserIdRef.current !== currentUserId && accountLang) {
@@ -70,7 +79,7 @@ export const I18nProvider = ({ children }) => {
       // User logged out or guest: preserve existing language in state/localStorage
       prevUserIdRef.current = null;
     }
-  }, [auth?.user, auth?.isLoading, language]);
+  }, [hasAuth, hasAuthUser, authUserId, authAccountLang, authIsLoading, language]);
 
   // Explicit language selector action
   const setLanguage = useCallback((langCode) => {
@@ -80,10 +89,10 @@ export const I18nProvider = ({ children }) => {
     localStorage.setItem(STORAGE_KEY, chosen);
 
     // Sync to backend profile if authenticated (silently handles unauthenticated visitors)
-    if (auth?.isAuthenticated) {
+    if (isAuthenticatedRef.current) {
       profileAPI.updatePreferences({ language: chosen }).catch(() => {});
     }
-  }, [auth?.isAuthenticated]);
+  }, []);
 
   // Translation function supporting safe English fallback and parameter interpolation
   const t = useCallback(
@@ -163,18 +172,21 @@ export const I18nProvider = ({ children }) => {
     [language]
   );
 
-  const value = {
-    language,
-    setLanguage,
-    t,
-    isRTL,
-    dir: activeLangConfig.dir,
-    supportedLanguages: SUPPORTED_LANGUAGES,
-    currentLanguageConfig: activeLangConfig,
-    formatNumber,
-    formatDate,
-    formatTime,
-  };
+  const value = useMemo(
+    () => ({
+      language,
+      setLanguage,
+      t,
+      isRTL,
+      dir: activeLangConfig.dir,
+      supportedLanguages: SUPPORTED_LANGUAGES,
+      currentLanguageConfig: activeLangConfig,
+      formatNumber,
+      formatDate,
+      formatTime,
+    }),
+    [language, setLanguage, t, isRTL, activeLangConfig, formatNumber, formatDate, formatTime]
+  );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 };

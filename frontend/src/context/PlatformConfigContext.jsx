@@ -5,7 +5,7 @@
  * feature flags, and real-time maintenance mode state.
  */
 
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { platformAPI, announcementsAPI } from '../utils/api';
 
 export const PlatformConfigContext = createContext(null);
@@ -50,6 +50,29 @@ const setDismissedAnnouncementIds = (ids) => {
   } catch {}
 };
 
+const areValuesEqual = (a, b) => {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!areValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, key) || !areValuesEqual(a[key], b[key])) {
+      return false;
+    }
+  }
+  return true;
+};
+
 export const PlatformConfigProvider = ({ children }) => {
   const [config, setConfig] = useState(DEFAULT_CONFIG);
   const [announcements, setAnnouncements] = useState([]);
@@ -64,14 +87,20 @@ export const PlatformConfigProvider = ({ children }) => {
       ]);
 
       if (configRes.status === 'fulfilled' && configRes.value?.data) {
-        setConfig((prev) => ({
-          ...prev,
-          ...configRes.value.data,
-        }));
+        setConfig((prev) => {
+          const next = {
+            ...prev,
+            ...configRes.value.data,
+          };
+          return areValuesEqual(prev, next) ? prev : next;
+        });
       }
 
       if (annRes.status === 'fulfilled' && annRes.value?.data?.announcements) {
-        setAnnouncements(annRes.value.data.announcements);
+        const nextAnnouncements = annRes.value.data.announcements;
+        setAnnouncements((prev) =>
+          areValuesEqual(prev, nextAnnouncements) ? prev : nextAnnouncements
+        );
       }
     } catch (err) {
       console.warn('[KEYFLOW] Failed to refresh platform config:', err);
@@ -108,8 +137,9 @@ export const PlatformConfigProvider = ({ children }) => {
     announcementsAPI.dismiss(id).catch(() => {});
   }, []);
 
-  const activeAnnouncements = announcements.filter(
-    (a) => !dismissedIds.includes(a.id)
+  const activeAnnouncements = useMemo(
+    () => announcements.filter((a) => !dismissedIds.includes(a.id)),
+    [announcements, dismissedIds]
   );
 
   const isFeatureEnabled = useCallback(
@@ -120,17 +150,28 @@ export const PlatformConfigProvider = ({ children }) => {
     [config]
   );
 
-  const value = {
-    config,
-    activeAnnouncements,
-    dismissedIds,
-    dismissAnnouncement,
-    refreshConfig: fetchConfigAndAnnouncements,
-    isMaintenanceMode: Boolean(config?.maintenance_mode),
-    maintenanceMessage: config?.maintenance_message || DEFAULT_CONFIG.maintenance_message,
-    isFeatureEnabled,
-    isLoading,
-  };
+  const value = useMemo(
+    () => ({
+      config,
+      activeAnnouncements,
+      dismissedIds,
+      dismissAnnouncement,
+      refreshConfig: fetchConfigAndAnnouncements,
+      isMaintenanceMode: Boolean(config?.maintenance_mode),
+      maintenanceMessage: config?.maintenance_message || DEFAULT_CONFIG.maintenance_message,
+      isFeatureEnabled,
+      isLoading,
+    }),
+    [
+      config,
+      activeAnnouncements,
+      dismissedIds,
+      dismissAnnouncement,
+      fetchConfigAndAnnouncements,
+      isFeatureEnabled,
+      isLoading,
+    ]
+  );
 
   return (
     <PlatformConfigContext.Provider value={value}>

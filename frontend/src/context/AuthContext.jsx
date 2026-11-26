@@ -10,7 +10,7 @@
  * - Supports graceful unconfigured fallback when VITE_CLERK_PUBLISHABLE_KEY is unset.
  */
 
-import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useAuth as useClerkAuth, useUser as useClerkUser, useClerk } from '@clerk/react';
 import { useSignIn, useSignUp } from '@clerk/react';
 import {
@@ -167,29 +167,54 @@ const ClerkAuthBridge = ({ children }) => {
   const { user: clerkUser } = useClerkUser();
   const clerk = useClerk();
   const { isLoaded: isSignInLoaded, signIn } = useSignIn();
-  const { isLoaded: isSignUpLoaded, signUp } = useSignUp();
+  const { isLoaded: _isSignUpLoaded, signUp } = useSignUp();
 
   const isAuthReady = Boolean(
     isLoaded && (isSignInLoaded || clerk?.loaded || clerk?.client?.signIn)
   );
 
+  // Sync mutable Clerk handles to refs after commit so context callbacks remain
+  // referentially stable without accessing refs during render.
+  const clerkRef = useRef(clerk);
+  const signInRef = useRef(signIn);
+  const signUpRef = useRef(signUp);
+  const getTokenRef = useRef(getToken);
+  useEffect(() => {
+    clerkRef.current = clerk;
+    signInRef.current = signIn;
+    signUpRef.current = signUp;
+    getTokenRef.current = getToken;
+  }, [clerk, signIn, signUp, getToken]);
+
   const [djangoUser, setDjangoUser] = useState(null);
-  const [isSyncing, setIsSyncing] = useState(true);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [settledClerkId, setSettledClerkId] = useState(null);
   const [isSigningOut, setIsSigningOut] = useState(false);
   const syncedClerkIdRef = useRef(null);
   const mountedRef = useRef(true);
+
+  const clerkUserId = clerkUser?.id ?? null;
+  const needsClerkSync = Boolean(
+    isLoaded &&
+    isSignedIn &&
+    clerkUserId &&
+    settledClerkId !== clerkUserId
+  );
+  // Keep initial readiness true while Clerk loads, resolve guest readiness in a single commit
+  // once isLoaded turns true, and gate signed-in sessions synchronously until backend sync settles.
+  const effectiveIsSyncing = !isLoaded || isSyncing || needsClerkSync;
 
   // Register Clerk dynamic token getter with Axios client
   useEffect(() => {
     registerTokenGetter(async () => {
       try {
-        const token = await getToken();
+        const token = await getTokenRef.current?.();
         return token;
       } catch {
         return null;
       }
     });
-  }, [getToken]);
+  }, []);
 
   // Synchronize Clerk user identity with Django PostgreSQL backend
   useEffect(() => {
@@ -200,14 +225,16 @@ const ClerkAuthBridge = ({ children }) => {
         setDjangoUser(null);
         applyUserSession(null);
       }
-      setIsSyncing(false);
+      setIsSyncing((prev) => (prev ? false : prev));
       syncedClerkIdRef.current = null;
+      setSettledClerkId((prev) => (prev !== null ? null : prev));
       return;
     }
 
     // If already synchronized for this exact Clerk ID, skip redundant sync
     if (syncedClerkIdRef.current === clerkUser.id && djangoUser) {
-      setIsSyncing(false);
+      setIsSyncing((prev) => (prev ? false : prev));
+      setSettledClerkId((prev) => (prev === clerkUser.id ? prev : clerkUser.id));
       return;
     }
 
@@ -216,9 +243,13 @@ const ClerkAuthBridge = ({ children }) => {
 
     const performSync = async () => {
       try {
-        const token = await getToken();
+        const token = await getTokenRef.current?.();
         if (!token) {
-          if (isMounted) setIsSyncing(false);
+          if (isMounted) {
+            syncedClerkIdRef.current = null;
+            setSettledClerkId(clerkUser.id);
+            setIsSyncing(false);
+          }
           return;
         }
 
@@ -238,17 +269,19 @@ const ClerkAuthBridge = ({ children }) => {
 
         if (isMounted && res?.data?.user) {
           syncedClerkIdRef.current = clerkUser.id;
+          setSettledClerkId(clerkUser.id);
           setDjangoUser(res.data.user);
           await applyUserSession(res.data.user);
         }
       } catch (err) {
         console.warn('[KEYFLOW Clerk] User sync notice, falling back to /api/auth/me/:', err?.response?.data || err?.message);
         try {
-          const freshToken = (await getToken()) || getStoredToken();
+          const freshToken = (await getTokenRef.current?.()) || getStoredToken();
           const meHeaders = freshToken ? { Authorization: `Bearer ${freshToken}` } : {};
           const meRes = await authAPI.me({ headers: meHeaders });
           if (isMounted && meRes?.data) {
             syncedClerkIdRef.current = clerkUser.id;
+            setSettledClerkId(clerkUser.id);
             setDjangoUser(meRes.data);
             await applyUserSession(meRes.data);
           }
@@ -280,6 +313,7 @@ const ClerkAuthBridge = ({ children }) => {
               isOfflineFallback: true,
             };
             syncedClerkIdRef.current = clerkUser.id;
+            setSettledClerkId(clerkUser.id);
             setDjangoUser(fallbackUser);
             await applyUserSession(fallbackUser);
           }
@@ -299,6 +333,7 @@ const ClerkAuthBridge = ({ children }) => {
   }, [isLoaded, isSignedIn, clerkUser?.id, getToken]);
 
   const logout = useCallback(async () => {
+    const activeClerk = clerkRef.current;
     setIsSigningOut(true);
     try {
       localStorage.removeItem('keyflow_current_user_id');
@@ -314,17 +349,18 @@ const ClerkAuthBridge = ({ children }) => {
     }
     setDjangoUser(null);
     syncedClerkIdRef.current = null;
+    setSettledClerkId(null);
 
     try {
-      if (clerk?.signOut) {
-        await clerk.signOut();
+      if (activeClerk?.signOut) {
+        await activeClerk.signOut();
       }
     } catch (err) {
       console.warn('[KEYFLOW Auth] Clerk signOut notice:', err?.message);
     } finally {
       setIsSigningOut(false);
     }
-  }, [clerk]);
+  }, []);
 
   const refreshUser = useCallback(async () => {
     try {
@@ -339,59 +375,94 @@ const ClerkAuthBridge = ({ children }) => {
     }
   }, []);
 
-  const value = {
-    user: djangoUser,
-    clerkUser,
-    isAuthenticated: Boolean(isSignedIn && djangoUser),
-    isLoading: !isLoaded || isSyncing,
-    isSyncing,
-    isSigningOut,
-    isClerkConfigured: true,
-    isAuthReady,
-    isLoaded,
-    getToken,
-    logout,
-    refreshUser,
-    // Compat stubs for components calling legacy context methods
-    login: async () => {
-      clerk.openSignIn();
-    },
-    register: async () => {
-      clerk.openSignUp();
-    },
-    loginWithGoogle: async (options = {}) => {
-      // 1. Inspect and clear any active Clerk session before initiating a new OAuth flow
-      if (clerk?.session || clerk?.user) {
-        try {
-          await clerk.signOut();
-        } catch (signOutErr) {
-          console.error('[KEYFLOW Clerk] Pre-login sign out failed:', signOutErr);
-          throw new Error('Unable to clear previous session before Google login. Please sign out manually.');
-        }
-      }
-      // 2. Clear any stored tokens or cached user IDs to prevent cross-account contamination
-      clearStoredToken();
-      try {
-        localStorage.removeItem('keyflow_current_user_id');
-      } catch {}
-      setLessonProgressUser(null);
-      setArcadeStorageUser(null);
-      setDjangoUser(null);
-      syncedClerkIdRef.current = null;
+  const stableGetToken = useCallback(async (...args) => {
+    return getTokenRef.current ? await getTokenRef.current(...args) : null;
+  }, []);
 
-      // 3. Resolve live authentication resource, waiting for Clerk readiness if initialization is in progress
-      const authResource = await getOrWaitAuthResource(clerk, signIn, signUp);
-      if (authResource?.authenticateWithRedirect) {
-        return await authResource.authenticateWithRedirect({
-          strategy: 'oauth_google',
-          redirectUrl: '/sso-callback',
-          redirectUrlComplete: options?.destination || '/',
-          oidcPrompt: 'select_account',
-        });
+  // Compat stubs for components calling legacy context methods
+  const login = useCallback(async () => {
+    clerkRef.current?.openSignIn();
+  }, []);
+
+  const register = useCallback(async () => {
+    clerkRef.current?.openSignUp();
+  }, []);
+
+  const loginWithGoogle = useCallback(async (options = {}) => {
+    const clerk = clerkRef.current;
+    const signIn = signInRef.current;
+    const signUp = signUpRef.current;
+
+    // 1. Inspect and clear any active Clerk session before initiating a new OAuth flow
+    if (clerk?.session || clerk?.user) {
+      try {
+        await clerk.signOut();
+      } catch (signOutErr) {
+        console.error('[KEYFLOW Clerk] Pre-login sign out failed:', signOutErr);
+        throw new Error('Unable to clear previous session before Google login. Please sign out manually.');
       }
-      throw new Error('Authentication service is still initializing. Please wait a moment and try again.');
-    },
-  };
+    }
+    // 2. Clear any stored tokens or cached user IDs to prevent cross-account contamination
+    clearStoredToken();
+    try {
+      localStorage.removeItem('keyflow_current_user_id');
+    } catch {}
+    setLessonProgressUser(null);
+    setArcadeStorageUser(null);
+    setDjangoUser(null);
+    syncedClerkIdRef.current = null;
+    setSettledClerkId(null);
+
+    // 3. Resolve live authentication resource, waiting for Clerk readiness if initialization is in progress
+    const authResource = await getOrWaitAuthResource(clerk, signIn, signUp);
+    if (authResource?.authenticateWithRedirect) {
+      return await authResource.authenticateWithRedirect({
+        strategy: 'oauth_google',
+        redirectUrl: '/sso-callback',
+        redirectUrlComplete: options?.destination || '/',
+        oidcPrompt: 'select_account',
+      });
+    }
+    throw new Error('Authentication service is still initializing. Please wait a moment and try again.');
+  }, []);
+
+  const isLoading = !isLoaded || effectiveIsSyncing;
+
+  const value = useMemo(
+    () => ({
+      user: djangoUser,
+      clerkUser,
+      isAuthenticated: Boolean(isSignedIn && djangoUser),
+      isLoading,
+      isSyncing: effectiveIsSyncing,
+      isSigningOut,
+      isClerkConfigured: true,
+      isAuthReady,
+      isLoaded,
+      getToken: stableGetToken,
+      logout,
+      refreshUser,
+      login,
+      register,
+      loginWithGoogle,
+    }),
+    [
+      djangoUser,
+      clerkUser,
+      isSignedIn,
+      isLoading,
+      effectiveIsSyncing,
+      isSigningOut,
+      isAuthReady,
+      isLoaded,
+      stableGetToken,
+      logout,
+      refreshUser,
+      login,
+      register,
+      loginWithGoogle,
+    ]
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
@@ -460,41 +531,54 @@ const FallbackAuthBridge = ({ children }) => {
     }
   }, []);
 
-  const value = {
-    user,
-    clerkUser: null,
-    isAuthenticated: Boolean(user),
-    isLoading,
-    isSyncing: isLoading,
-    isSigningOut,
-    isClerkConfigured: false,
-    isAuthReady: !isLoading,
-    isLoaded: !isLoading,
-    getToken: async () => getStoredToken(),
-    logout,
-    refreshUser,
-    login: async ({ email, password }) => {
-      const res = await authAPI.login({ email, password });
-      setStoredToken(res.data.token);
-      setUser(res.data.user);
-      await applyUserSession(res.data.user);
-      return res.data.user;
-    },
-    register: async (payload) => {
-      const res = await authAPI.register(payload);
-      setStoredToken(res.data.token);
-      setUser(res.data.user);
-      await applyUserSession(res.data.user);
-      return res.data.user;
-    },
-    loginWithGoogle: async (payload) => {
-      const res = await authAPI.googleLogin(payload);
-      setStoredToken(res.data.token);
-      setUser(res.data.user);
-      await applyUserSession(res.data.user);
-      return res.data.user;
-    },
-  };
+  const getToken = useCallback(async () => getStoredToken(), []);
+
+  const login = useCallback(async ({ email, password }) => {
+    const res = await authAPI.login({ email, password });
+    setStoredToken(res.data.token);
+    setUser(res.data.user);
+    await applyUserSession(res.data.user);
+    return res.data.user;
+  }, []);
+
+  const register = useCallback(async (payload) => {
+    const res = await authAPI.register(payload);
+    setStoredToken(res.data.token);
+    setUser(res.data.user);
+    await applyUserSession(res.data.user);
+    return res.data.user;
+  }, []);
+
+  const loginWithGoogle = useCallback(async (payload) => {
+    const res = await authAPI.googleLogin(payload);
+    setStoredToken(res.data.token);
+    setUser(res.data.user);
+    await applyUserSession(res.data.user);
+    return res.data.user;
+  }, []);
+
+  const isAuthenticated = Boolean(user);
+
+  const value = useMemo(
+    () => ({
+      user,
+      clerkUser: null,
+      isAuthenticated,
+      isLoading,
+      isSyncing: isLoading,
+      isSigningOut,
+      isClerkConfigured: false,
+      isAuthReady: !isLoading,
+      isLoaded: !isLoading,
+      getToken,
+      logout,
+      refreshUser,
+      login,
+      register,
+      loginWithGoogle,
+    }),
+    [user, isAuthenticated, isLoading, isSigningOut, getToken, logout, refreshUser, login, register, loginWithGoogle]
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
