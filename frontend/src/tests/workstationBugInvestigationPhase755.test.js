@@ -221,7 +221,8 @@ describe('Phase 7.55: Workstation Character Feedback & Custom Passage Preservati
 
     it('verifies WorkstationPage uses synchronous typedRef to eliminate stale React closures', () => {
       assert.equal(workstationPageSource.includes('const typedRef = useRef(\'\');'), true, 'typedRef must be defined');
-      assert.equal(workstationPageSource.includes('typedRef.current = typed;'), true, 'typedRef must be synced on render');
+      assert.equal(workstationPageSource.includes('const [typed, setTyped]'), false, 'typed must not lag behind per-keystroke React state');
+      assert.equal(workstationPageSource.includes('typedRef.current = target.typed;'), true, 'typedRef must sync synchronously on Switch Mode restore');
       assert.equal(workstationPageSource.includes('typedRef.current = val;'), true, 'typedRef must be updated synchronously in handleInputChange');
       assert.equal(workstationPageSource.includes('typedRef.current = \'\';'), true, 'typedRef must be reset in handleReset');
     });

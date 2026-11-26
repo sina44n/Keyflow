@@ -156,8 +156,8 @@ describe('KEYFLOW Workstation Typing Performance & Backend Recovery Contract', (
         'WorkstationPage must clear pacing spans cache on resize and reset'
       );
       assert.ok(
-        workstationContent.includes('cachedPacingSpansRef.current.length !== currentTargetText.length'),
-        'updatePacingLine must self-heal if cached NodeList length mismatches current passage'
+        workstationContent.includes('cachedPacingSpansRef.current.length !== renderedLengthRef.current'),
+        'updatePacingLine must self-heal if cached NodeList length mismatches rendered passage window'
       );
       assert.ok(
         workstationContent.includes('!cachedPacingSpansRef.current[0].isConnected'),

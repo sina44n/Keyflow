@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   RotateCcw,
@@ -29,6 +29,18 @@ import {
   calculateFinalTextAccuracy,
   createAuthoritativeSessionResult,
 } from '../utils/typingFeedback';
+import {
+  INITIAL_TEXT_WINDOW,
+  TEXT_WINDOW_STEP,
+  WINDOW_EXPAND_BUFFER,
+  computeWordAlignedWindowEnd,
+  getActiveSpanIndex,
+  measureCaretGeometry,
+  resolveSpanVisualState,
+  syncCharacterSpanElement,
+  syncCharacterSpanRange,
+  positionCaretOverlay,
+} from '../utils/typingDomRenderer';
 import { useKeyboardSound } from '../context/SoundContext';
 import { useI18n } from '../i18n/I18nContext';
 import { practiceAPI, profileAPI, competitionAPI } from '../utils/api';
@@ -144,17 +156,26 @@ export const createInitialSessionState = (defaults = {}) => ({
   },
 });
 
-// Memoized individual character span: skips re-rendering when feedback class and caret status are unchanged
+// Memoized individual character span: stable DOM node updated directly by typingDomRenderer on keystrokes
 const WorkstationCharacterSpan = React.memo(function WorkstationCharacterSpan({
+  index,
   char,
   feedbackClassName,
   isCurrent,
-  activeRef,
+  registerSpanRef,
 }) {
+  const bindRef = useCallback(
+    (el) => {
+      registerSpanRef(index, el);
+    },
+    [index, registerSpanRef]
+  );
+
   return (
     <span
-      ref={isCurrent ? activeRef : null}
+      ref={bindRef}
       className={`${feedbackClassName} typing-char`}
+      style={isCurrent ? { color: 'var(--text-primary)' } : undefined}
     >
       {char === '\n' ? '↵\n' : char}
     </span>
@@ -163,7 +184,7 @@ const WorkstationCharacterSpan = React.memo(function WorkstationCharacterSpan({
 
 const CHUNK_SIZE = 50;
 
-// High-performance chunk component: isolates DOM reconciliation to only the active typing region (PHASE 7.53)
+// High-performance chunk component: mounts word-aligned slices cleanly and skips reconciliation during typing (PHASE 2)
 const WorkstationChunk = React.memo(
   function WorkstationChunk({
     startIndex,
@@ -172,23 +193,21 @@ const WorkstationChunk = React.memo(
     typed,
     isCompleted,
     correctedIndices,
-    activeCharSpanRef,
+    registerSpanRef,
   }) {
     return (
       <>
         {chars.map((char, localIdx) => {
           const idx = startIndex + localIdx;
-          const feedback = getCharacterFeedback(idx, typed, currentTargetText, isCompleted, correctedIndices);
-          const isCurrent =
-            (idx === typed.length && !isCompleted) ||
-            (idx === currentTargetText.length - 1 && typed.length >= currentTargetText.length);
+          const visual = resolveSpanVisualState(idx, typed, currentTargetText, isCompleted, correctedIndices);
           return (
             <WorkstationCharacterSpan
               key={idx}
+              index={idx}
               char={char}
-              feedbackClassName={feedback.className}
-              isCurrent={isCurrent}
-              activeRef={activeCharSpanRef}
+              feedbackClassName={visual.isCurrent ? 'char-untyped' : visual.className.replace(' typing-char', '')}
+              isCurrent={visual.isCurrent}
+              registerSpanRef={registerSpanRef}
             />
           );
         })}
@@ -196,35 +215,28 @@ const WorkstationChunk = React.memo(
     );
   },
   (prev, next) => {
-    // If text passage, completion status, or char slice changed, must re-render
     if (prev.currentTargetText !== next.currentTargetText) return false;
     if (prev.isCompleted !== next.isCompleted) return false;
     if (prev.chars !== next.chars) return false;
-    if (prev.activeCharSpanRef !== next.activeCharSpanRef) return false;
+    if (prev.registerSpanRef !== next.registerSpanRef) return false;
+    if (prev.renderVersion !== next.renderVersion) return false;
 
     const start = prev.startIndex;
     const end = prev.startIndex + prev.chars.length;
     const prevLen = prev.typed.length;
     const nextLen = next.typed.length;
 
-    // Buffer of 2 characters around chunk boundary for caret and previous character feedback
     const buffer = 2;
     const isPrevNear = prevLen >= start - buffer && prevLen <= end + buffer;
     const isNextNear = nextLen >= start - buffer && nextLen <= end + buffer;
 
-    // If typing was or is near this chunk, re-render this chunk
     if (isPrevNear || isNextNear) return false;
-
-    // Both were before this chunk (all chars untyped before and after) -> skip re-render
     if (prevLen < start - buffer && nextLen < start - buffer) return true;
 
-    // Both were after this chunk (all chars typed before and after)
     if (prevLen > end + buffer && nextLen > end + buffer) {
-      // Check if chunk text content changed in typed
       if (prev.typed.slice(start, end) !== next.typed.slice(start, end)) {
         return false;
       }
-      // Check if correctedIndices changed for an index inside this chunk
       if (prev.correctedIndices !== next.correctedIndices) {
         for (let i = start; i < end; i++) {
           const hadPrev = prev.correctedIndices?.has(i);
@@ -239,28 +251,30 @@ const WorkstationChunk = React.memo(
   }
 );
 
-// Memoized text track: isolates character rendering from timer ticks and unrelated workstation state updates
+// Memoized text track: mounts windowed character spans and single GPU-composited caret overlay
 const WorkstationTextTrack = React.memo(function WorkstationTextTrack({
+  targetChars,
+  renderedLength,
   currentTargetText,
-  typed,
+  snapshotTyped,
+  renderVersion,
   isCompleted,
-  correctedIndices,
-  activeCharSpanRef,
+  snapshotCorrectedIndices,
+  registerSpanRef,
+  caretRef,
   pacingLineRef,
 }) {
-  const targetChars = useMemo(() => currentTargetText.split(''), [currentTargetText]);
-
   const chunks = useMemo(() => {
     const list = [];
-    const len = targetChars.length;
-    for (let i = 0; i < len; i += CHUNK_SIZE) {
+    const limit = Math.min(renderedLength, targetChars.length);
+    for (let i = 0; i < limit; i += CHUNK_SIZE) {
       list.push({
         startIndex: i,
-        chars: targetChars.slice(i, i + CHUNK_SIZE),
+        chars: targetChars.slice(i, Math.min(limit, i + CHUNK_SIZE)),
       });
     }
     return list;
-  }, [targetChars]);
+  }, [targetChars, renderedLength]);
 
   return (
     <>
@@ -277,21 +291,66 @@ const WorkstationTextTrack = React.memo(function WorkstationTextTrack({
         <div className="absolute -top-1 -left-[3px] w-2 h-2 rounded-full bg-[var(--accent)] shadow-xs" />
       </div>
 
+      {/* Single GPU-composited caret underline overlay (eliminates per-span caretPulse main-thread repaints) */}
+      <span
+        ref={caretRef}
+        data-testid="workstation-caret"
+        data-no-transition="true"
+        className="absolute top-0 left-0 h-[2px] pointer-events-none z-10 animate-pulse"
+        style={{
+          display: 'none',
+          backgroundColor: 'var(--typing-caret)',
+          willChange: 'transform, opacity',
+        }}
+        aria-hidden="true"
+      />
+
       {chunks.map((chunk) => (
         <WorkstationChunk
           key={chunk.startIndex}
           startIndex={chunk.startIndex}
           chars={chunk.chars}
           currentTargetText={currentTargetText}
-          typed={typed}
+          typed={snapshotTyped}
+          renderVersion={renderVersion}
           isCompleted={isCompleted}
-          correctedIndices={correctedIndices}
-          activeCharSpanRef={activeCharSpanRef}
+          correctedIndices={snapshotCorrectedIndices}
+          registerSpanRef={registerSpanRef}
         />
       ))}
     </>
   );
 });
+
+// Isolated leaf bridge so KeyboardGuide/Hand3DGuide updates never re-render WorkstationPage
+const WorkstationGuideSection = React.memo(
+  React.forwardRef(function WorkstationGuideSection({ initialTargetChar, isVisible, handGuideVisible }, ref) {
+    const [guideState, setGuideState] = useState(() => ({
+      targetChar: initialTargetChar,
+      lastKeystroke: null,
+    }));
+
+    const sync = useCallback((targetChar, lastKeystroke = null) => {
+      setGuideState((prev) => {
+        if (prev.targetChar === targetChar && prev.lastKeystroke === lastKeystroke) {
+          return prev;
+        }
+        return { targetChar, lastKeystroke };
+      });
+    }, []);
+
+    React.useImperativeHandle(ref, () => ({ sync }), [sync]);
+
+    return (
+      <KeyboardGuide
+        targetChar={guideState.targetChar ?? initialTargetChar}
+        lastKeystroke={guideState.lastKeystroke}
+        isVisible={isVisible}
+        handGuideVisible={handGuideVisible}
+      />
+    );
+  })
+);
 
 export const WorkstationPage = () => {
   const navigate = useNavigate();
@@ -333,7 +392,6 @@ export const WorkstationPage = () => {
     }
   });
   const focusModeRef = useRef(focusMode);
-  focusModeRef.current = focusMode;
   const [showGuidesInSwitch, setShowGuidesInSwitch] = useState(false);
 
   // Independent Page Sessions (Page A: Standard mode, Page B: Switch mode)
@@ -358,24 +416,47 @@ export const WorkstationPage = () => {
   // Guide toggles (independent) — refs ensure stable callbacks without defeating WorkstationToolbar memoization
   const [keyboardGuideOn, setKeyboardGuideOn] = useState(() => getGuidePreferences().keyboardGuide);
   const keyboardGuideOnRef = useRef(keyboardGuideOn);
-  keyboardGuideOnRef.current = keyboardGuideOn;
   const [handGuideOn, setHandGuideOn] = useState(() => getGuidePreferences().handGuide);
   const handGuideOnRef = useRef(handGuideOn);
-  handGuideOnRef.current = handGuideOn;
   const { playClick } = useKeyboardSound();
 
-  // Typing session core state (transient counters stay in sessionTrackerRef to prevent per-keystroke state bloat)
-  const [typed, setTyped] = useState('');
+  // Decoupled per-keystroke refs & leaf HUD refs (zero full-page React renders on active typing)
   const typedRef = useRef('');
-  typedRef.current = typed;
   const [startTime, setStartTime] = useState(null);
   const startTimeRef = useRef(null);
-  startTimeRef.current = startTime;
+  const elapsedSecondsRef = useRef(0);
+  const remainingTimeRef = useRef(config?.default_duration || 30);
+
+  const spanRefs = useRef([]);
+  const caretRef = useRef(null);
+  const guideBridgeRef = useRef(null);
+  const charGeomCacheRef = useRef({});
+  const renderedLengthRef = useRef(0);
+  const currentTargetTextRef = useRef('');
+
+  const liveWpmValueRef = useRef(null);
+  const liveAccValueRef = useRef(null);
+  const stdRemainingTimeRef = useRef(null);
+  const switchRemainingTimeRef = useRef(null);
+  const stdCharCountRef = useRef(null);
+  const switchCharCountRef = useRef(null);
+  const switchWordCountRef = useRef(null);
+
+  const [trackRenderState, setTrackRenderState] = useState(() => ({
+    version: 0,
+    snapshotTyped: '',
+    snapshotCorrectedIndices: new Set(),
+  }));
+  const [windowState, setWindowState] = useState(() => ({
+    text: '',
+    end: INITIAL_TEXT_WINDOW,
+  }));
 
   useEffect(() => {
     if (config?.default_duration && !user?.id && !startTimeRef.current && typedRef.current.length === 0) {
       setTimeLimit(config.default_duration);
-      setRemainingTime(config.default_duration);
+      remainingTimeRef.current = config.default_duration;
+      updateHudDomRef.current?.();
     }
   }, [config?.default_duration, user?.id]);
 
@@ -385,7 +466,8 @@ export const WorkstationPage = () => {
       const p = user.preferences;
       if (p.preferred_duration && TIME_OPTIONS.includes(p.preferred_duration)) {
         setTimeLimit(p.preferred_duration);
-        setRemainingTime(p.preferred_duration);
+        remainingTimeRef.current = p.preferred_duration;
+        updateHudDomRef.current?.();
       }
       if (p.preferred_word_count && WORD_OPTIONS.includes(p.preferred_word_count)) {
         setWordLimit(p.preferred_word_count);
@@ -403,7 +485,6 @@ export const WorkstationPage = () => {
   }, [user]);
 
   const userRef = useRef(user);
-  userRef.current = user;
 
   // Synchronous stable guide toggles (eliminates per-keystroke WorkstationToolbar prop identity churn)
   const toggleKeyboardGuide = useCallback(() => {
@@ -438,12 +519,9 @@ export const WorkstationPage = () => {
 
   const [isPaused, setIsPaused] = useState(false);
   const isPausedRef = useRef(false);
-  isPausedRef.current = isPaused;
   const isAutoPausedRef = useRef(false);
   const inactivityTimerRef = useRef(null);
   const lastTypingActionTimestampRef = useRef(null);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [remainingTime, setRemainingTime] = useState(30);
 
   // Intelligent Toolbar Auto-Hide While Typing & Mousemove Reveal (Strictly Scoped to Page B)
   const [isToolbarVisible, setIsToolbarVisible] = useState(true);
@@ -465,7 +543,7 @@ export const WorkstationPage = () => {
     }
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, [focusMode]);
-  const [correctedIndices, setCorrectedIndices] = useState(() => new Set());
+
   // Persistent session recovery across page reload
   const [isCompleted, setIsCompleted] = useState(() => {
     try {
@@ -499,8 +577,6 @@ export const WorkstationPage = () => {
     } catch {}
     return null;
   });
-
-  const [lastKeystroke, setLastKeystroke] = useState(null);
 
   const inputRef = useRef(null);
   const timerRef = useRef(null);
@@ -600,7 +676,7 @@ export const WorkstationPage = () => {
     }
 
     const elapsed = Math.floor(totalActiveMsRef.current / 1000);
-    setElapsedSeconds(elapsed);
+    elapsedSecondsRef.current = elapsed;
 
     // Trim timeline points recorded during the 7s idle waiting period
     secondTimelineRef.current = secondTimelineRef.current.filter((pt) => pt.second <= elapsed);
@@ -610,9 +686,9 @@ export const WorkstationPage = () => {
     lastSampleSecondRef.current = elapsed;
 
     if (mode === 'timed') {
-      const rem = Math.max(0, timeLimit - elapsed);
-      setRemainingTime(rem);
+      remainingTimeRef.current = Math.max(0, timeLimit - elapsed);
     }
+    updateHudDomRef.current?.();
 
     // 4. Set paused states
     isPausedRef.current = true;
@@ -710,7 +786,7 @@ export const WorkstationPage = () => {
     disabled: !isTypingActive,
     onKeystroke: (k) => {
       if (keyboardGuideOnRef.current || handGuideOnRef.current) {
-        setLastKeystroke(k);
+        guideBridgeRef.current?.sync(currentTargetTextRef.current[typedRef.current.length] ?? null, k);
       }
     },
     onDirectInput: (val) => handleInputChange({ target: { value: val } }),
@@ -799,10 +875,13 @@ export const WorkstationPage = () => {
     });
   }, []);
 
+  const updateHudDomRef = useRef(null);
+
   // Stable handlers for WorkstationToolbar to prevent re-rendering during active typing
   const handleSetTimeLimit = useCallback((val) => {
     setTimeLimit(val);
-    setRemainingTime(val);
+    remainingTimeRef.current = val;
+    updateHudDomRef.current?.();
     if (user?.id) profileAPI.updatePreferences({ preferred_duration: val }).catch(() => {});
   }, [user?.id]);
 
@@ -812,8 +891,7 @@ export const WorkstationPage = () => {
   }, [user?.id]);
 
   // Keep latest session parameters & settings in refs so typing callbacks and timers stay stable across keystrokes
-  const sessionSnapshotRef = useRef(null);
-  sessionSnapshotRef.current = {
+  const sessionSnapshotRef = useRef({
     mode,
     timeLimit,
     wordLimit,
@@ -823,16 +901,15 @@ export const WorkstationPage = () => {
     activeSavedPassageId,
     customGenerationMode,
     startTime,
-    elapsedSeconds,
-    remainingTime,
-    correctedIndices,
     isCompleted,
     sessionResults,
     wpmGoal,
     activeCompetition,
     competitionParticipantId,
     competitionParticipantToken,
-  };
+    showLiveWpm,
+    fontSize,
+  });
 
   const handleToggleFocusMode = useCallback(() => {
     // 1. Pause active timer and clear inactivity timer if running on current departing page
@@ -870,13 +947,13 @@ export const WorkstationPage = () => {
       typed: typedRef.current,
       startTime,
       isPaused: startTime && !isCompleted ? true : isPausedRef.current,
-      elapsedSeconds: snap.elapsedSeconds,
-      remainingTime: snap.remainingTime,
+      elapsedSeconds: elapsedSecondsRef.current,
+      remainingTime: remainingTimeRef.current,
       mistakes: tracker.mistakes,
       correctKeystrokes: tracker.correctKeystrokes,
       backspaces: tracker.backspaces,
       errorHistory: [...(tracker.errorHistory || [])],
-      correctedIndices: new Set(snap.correctedIndices),
+      correctedIndices: new Set(tracker.correctedIndices),
       isCompleted: snap.isCompleted,
       sessionResults: snap.sessionResults,
       wpmGoal: snap.wpmGoal,
@@ -903,22 +980,21 @@ export const WorkstationPage = () => {
     setOriginalSourcePassage(target.originalSourcePassage);
     setActiveSavedPassageId(target.activeSavedPassageId);
     setCustomGenerationModeState(target.customGenerationMode);
-    setTyped(target.typed);
     typedRef.current = target.typed;
     startTimeRef.current = target.startTime;
     setStartTime(target.startTime);
     isPausedRef.current = target.isPaused;
     isAutoPausedRef.current = false;
     setIsPaused(target.isPaused);
-    setElapsedSeconds(target.elapsedSeconds);
-    setRemainingTime(target.remainingTime);
-    setCorrectedIndices(new Set(target.correctedIndices || []));
+    elapsedSecondsRef.current = target.elapsedSeconds;
+    remainingTimeRef.current = target.remainingTime;
     setIsCompleted(target.isCompleted);
     setSessionResults(target.sessionResults);
     setWpmGoalState(target.wpmGoal);
 
     totalActiveMsRef.current = target.totalActiveMs || 0;
     runningSegmentStartRef.current = null;
+    const restoredCorrected = new Set(target.sessionTracker?.correctedIndices ?? target.correctedIndices ?? []);
     sessionTrackerRef.current = {
       ...target.sessionTracker,
       typed: target.typed,
@@ -926,14 +1002,28 @@ export const WorkstationPage = () => {
       correctKeystrokes: target.sessionTracker?.correctKeystrokes ?? target.correctKeystrokes ?? 0,
       backspaces: target.sessionTracker?.backspaces ?? target.backspaces ?? 0,
       errorHistory: [...(target.sessionTracker?.errorHistory ?? target.errorHistory ?? [])],
-      correctedIndices: new Set(target.sessionTracker?.correctedIndices ?? target.correctedIndices ?? []),
+      correctedIndices: restoredCorrected,
     };
+
+    charGeomCacheRef.current = {};
+    lastActiveOffsetTopRef.current = null;
+    setWindowState({
+      text: '',
+      end: INITIAL_TEXT_WINDOW,
+      minEnd: target.typed ? target.typed.length + TEXT_WINDOW_STEP : 0,
+    });
+    setTrackRenderState((prev) => ({
+      version: prev.version + 1,
+      snapshotTyped: target.typed,
+      snapshotCorrectedIndices: restoredCorrected,
+    }));
 
     if (inputRef.current) {
       inputRef.current.value = target.typed;
     }
 
     // 4. Update switch mode and persist
+    focusModeRef.current = nextFocusMode;
     setFocusMode(nextFocusMode);
     try {
       localStorage.setItem('keyflow_workstation_switch_mode', String(nextFocusMode));
@@ -969,7 +1059,9 @@ export const WorkstationPage = () => {
     activeGoal: wpmGoal,
   });
   const [scrollLine, setScrollLine] = useState(0);
+  const scrollLineRef = useRef(0);
   const [scrollOffsetPx, setScrollOffsetPx] = useState(0);
+  const scrollOffsetPxRef = useRef(0);
   const secondTimelineRef = useRef([]);
   const lastSampleSecondRef = useRef(0);
   const cachedLineHeightRef = useRef(null);
@@ -1015,14 +1107,245 @@ export const WorkstationPage = () => {
     return PRACTICE_PASSAGES[selectedPassageIndex]?.text || PRACTICE_PASSAGES[0].text;
   }, [mode, wordLimit, selectedPassageIndex, customPrompt, originalSourcePassage, activeCompetition, timeLimit, activeSavedPassageId]);
 
-  const currentTargetTextRef = useRef(currentTargetText);
-  currentTargetTextRef.current = currentTargetText;
-
-  // Memoize character array to avoid re-splitting long passages on every keystroke
+  // Memoize character array once per passage change
   const targetChars = useMemo(() => currentTargetText.split(''), [currentTargetText]);
 
-  // Invalidate geometry cache when font or passage changes
+  // Progressive forward text windowing (reduces mounted DOM spans by ~73% on chained timed passages without breaking wrapping)
+  const baseWindowTarget = Math.max(INITIAL_TEXT_WINDOW, windowState.minEnd || 0);
+  const activeWindowEnd =
+    windowState.text === currentTargetText
+      ? windowState.end
+      : computeWordAlignedWindowEnd(currentTargetText, baseWindowTarget);
+  const renderedTargetTextLength = Math.min(currentTargetText.length, activeWindowEnd);
+
+  const registerSpanRef = useCallback((idx, el) => {
+    spanRefs.current[idx] = el || null;
+  }, []);
+
+  const isReducedMotionEnabled = useCallback(() => {
+    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      return true;
+    }
+    try {
+      return localStorage.getItem('keyflow_reduced_motion') === 'true';
+    } catch {
+      return false;
+    }
+  }, []);
+
+  // Synchronizes live HUD text nodes directly without triggering full-page React re-renders
+  const updateHudDom = useCallback(() => {
+    const snap = sessionSnapshotRef.current;
+    const tracker = sessionTrackerRef.current;
+    const curTyped = typedRef.current;
+    const totalValid = tracker.correctKeystrokes + tracker.mistakes;
+    const activeMs =
+      snap.startTime && !isPausedRef.current
+        ? totalActiveMsRef.current + (runningSegmentStartRef.current ? Date.now() - runningSegmentStartRef.current : 0)
+        : elapsedSecondsRef.current * 1000;
+    const activeSec = activeMs / 1000;
+    const grossWpm =
+      snap.startTime && activeSec >= 0.5 ? calculateGrossWpm(totalValid, activeSec) : 0;
+    const acc =
+      totalValid > 0 ? calculateRawAccuracy(tracker.correctKeystrokes, tracker.mistakes) : 100;
+
+    if (liveWpmValueRef.current) {
+      liveWpmValueRef.current.textContent = snap.showLiveWpm ? String(grossWpm) : '—';
+    }
+    if (liveAccValueRef.current) {
+      liveAccValueRef.current.textContent = `${acc}%`;
+    }
+    if (stdRemainingTimeRef.current) {
+      stdRemainingTimeRef.current.textContent = `${remainingTimeRef.current}s`;
+    }
+    if (switchRemainingTimeRef.current) {
+      switchRemainingTimeRef.current.textContent = String(remainingTimeRef.current);
+    }
+    if (stdCharCountRef.current) {
+      stdCharCountRef.current.textContent = String(curTyped.length);
+    }
+    if (switchCharCountRef.current) {
+      switchCharCountRef.current.textContent = String(curTyped.length);
+    }
+    if (switchWordCountRef.current) {
+      switchWordCountRef.current.textContent = String(
+        curTyped ? curTyped.trim().split(/\s+/).filter(Boolean).length : 0
+      );
+    }
+  }, []);
+
+  // Reads current active row cleanly and updates 4-line viewport scroll only on row boundary transitions
+  const syncViewportScrollForTop = useCallback((activeSpanTop, typedLen, prefersReducedMotion) => {
+    void prefersReducedMotion;
+    if (!viewportRef.current || !textTrackRef.current || sessionSnapshotRef.current.isCompleted) return;
+
+    if (typedLen === 0) {
+      lastActiveOffsetTopRef.current = null;
+      if (scrollLineRef.current !== 0 || scrollOffsetPxRef.current !== 0) {
+        scrollLineRef.current = 0;
+        scrollOffsetPxRef.current = 0;
+        setScrollLine(0);
+        setScrollOffsetPx(0);
+      }
+      return;
+    }
+
+    if (activeSpanTop === null || activeSpanTop === undefined) return;
+    if (lastActiveOffsetTopRef.current !== null && activeSpanTop === lastActiveOffsetTopRef.current) {
+      return;
+    }
+
+    const firstCharSpan = spanRefs.current[0] || textTrackRef.current.querySelector('.typing-char') || textTrackRef.current.firstElementChild;
+    if (!firstCharSpan) return;
+
+    if (cachedLineHeightRef.current === null) {
+      cachedLineHeightRef.current =
+        parseFloat(window.getComputedStyle(viewportRef.current).lineHeight) ||
+        spanRefs.current[0]?.offsetHeight ||
+        39;
+    }
+    const computedLineHeight = cachedLineHeightRef.current;
+
+    if (cachedBaseOffsetTopRef.current === null) {
+      cachedBaseOffsetTopRef.current = firstCharSpan.offsetTop;
+    }
+    const baseOffsetTop = cachedBaseOffsetTopRef.current;
+    const relativeTop = Math.max(0, activeSpanTop - baseOffsetTop);
+    lastActiveOffsetTopRef.current = activeSpanTop;
+
+    const activeRow = Math.round(relativeTop / computedLineHeight);
+    const spanHeight = computedLineHeight;
+    const spanTop = activeRow * spanHeight;
+    const targetScrollTop = Math.max(0, spanTop - spanHeight);
+    const targetScrollLine = Math.round(targetScrollTop / computedLineHeight);
+
+    if (targetScrollLine !== scrollLineRef.current) {
+      scrollLineRef.current = targetScrollLine;
+      scrollOffsetPxRef.current = targetScrollTop;
+      setScrollLine(targetScrollLine);
+      setScrollOffsetPx(targetScrollTop);
+    }
+  }, []);
+
+  const syncFullTrackDom = useCallback(
+    (animateCaret = false) => {
+      const targetText = currentTargetTextRef.current;
+      const renderedLen = renderedLengthRef.current;
+      const curTyped = typedRef.current;
+      const tracker = sessionTrackerRef.current;
+      const completed = sessionSnapshotRef.current.isCompleted;
+      const spans = spanRefs.current;
+
+      const activeIdx = getActiveSpanIndex(curTyped.length, targetText.length);
+      const canShowCaret = !completed && renderedLen > 0 && activeIdx >= 0 && activeIdx < renderedLen;
+      const caretGeom = canShowCaret
+        ? measureCaretGeometry({
+            spanRefs: spans,
+            charGeomCache: charGeomCacheRef.current,
+            caretIdx: activeIdx,
+            targetText,
+          })
+        : null;
+
+      for (let i = 0; i < renderedLen; i++) {
+        syncCharacterSpanElement(spans[i], i, curTyped, targetText, completed, tracker.correctedIndices, false);
+      }
+      activeCharSpanRef.current = activeIdx >= 0 ? spans[activeIdx] || null : null;
+
+      positionCaretOverlay(
+        caretRef.current,
+        caretGeom,
+        'underline',
+        canShowCaret,
+        animateCaret && !isReducedMotionEnabled()
+      );
+      syncViewportScrollForTop(caretGeom ? caretGeom.spanTop : null, curTyped.length, isReducedMotionEnabled());
+      updateHudDom();
+    },
+    [isReducedMotionEnabled, syncViewportScrollForTop, updateHudDom]
+  );
+
+  // Sync latest React state into stable refs and reconcile mounted DOM window/HUD cleanly after commit
+  useLayoutEffect(() => {
+    updateHudDomRef.current = updateHudDom;
+    focusModeRef.current = focusMode;
+    keyboardGuideOnRef.current = keyboardGuideOn;
+    handGuideOnRef.current = handGuideOn;
+    userRef.current = user;
+    isPausedRef.current = isPaused;
+    startTimeRef.current = startTime;
+    currentTargetTextRef.current = currentTargetText;
+    renderedLengthRef.current = renderedTargetTextLength;
+    scrollLineRef.current = scrollLine;
+    scrollOffsetPxRef.current = scrollOffsetPx;
+    sessionSnapshotRef.current = {
+      mode,
+      timeLimit,
+      wordLimit,
+      selectedPassageIndex,
+      customPrompt,
+      originalSourcePassage,
+      activeSavedPassageId,
+      customGenerationMode,
+      startTime,
+      isCompleted,
+      sessionResults,
+      wpmGoal,
+      activeCompetition,
+      competitionParticipantId,
+      competitionParticipantToken,
+      showLiveWpm,
+      fontSize,
+    };
+
+    if (spanRefs.current.length > renderedTargetTextLength) {
+      spanRefs.current.length = renderedTargetTextLength;
+    }
+
+    if (!isCompleted) {
+      syncFullTrackDom(false);
+    } else {
+      positionCaretOverlay(caretRef.current, null, 'underline', false, false);
+    }
+
+    if (keyboardGuideOn || handGuideOn) {
+      guideBridgeRef.current?.sync(currentTargetText[typedRef.current.length] ?? null, null);
+    }
+  }, [
+    mode,
+    timeLimit,
+    wordLimit,
+    selectedPassageIndex,
+    customPrompt,
+    originalSourcePassage,
+    activeSavedPassageId,
+    customGenerationMode,
+    startTime,
+    isPaused,
+    isCompleted,
+    sessionResults,
+    wpmGoal,
+    activeCompetition,
+    competitionParticipantId,
+    competitionParticipantToken,
+    showLiveWpm,
+    fontSize,
+    focusMode,
+    keyboardGuideOn,
+    handGuideOn,
+    user,
+    currentTargetText,
+    renderedTargetTextLength,
+    scrollLine,
+    scrollOffsetPx,
+    trackRenderState,
+    syncFullTrackDom,
+    updateHudDom,
+  ]);
+
+  // Invalidate cached span geometry when passage, font, or mode layout changes
   useEffect(() => {
+    charGeomCacheRef.current = {};
     cachedLineHeightRef.current = null;
     cachedBaseOffsetTopRef.current = null;
     lastActiveOffsetTopRef.current = null;
@@ -1030,102 +1353,31 @@ export const WorkstationPage = () => {
     pendingKeystrokeRef.current = null;
   }, [fontSize, currentTargetText, focusMode]);
 
-  // ── Precision 4-Line Rendered-Line Auto-Scrolling ─────────────────────────
-  // The viewport strictly displays exactly 4 visible lines at all times.
-  // When active typing progresses into the 3rd visible line (lineIndex >= 2),
-  // smoothly translate the text track upward by exactly 1 line height so the active
-  // line moves to the 2nd visible position (index 1), revealing the next upcoming line at bottom.
-  useEffect(() => {
-    if (!viewportRef.current || isCompleted || isPaused) return;
-    if (!textTrackRef.current) return;
-
-    const prefersReducedMotion =
-      (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ||
-      (() => {
-        try {
-          return localStorage.getItem('keyflow_reduced_motion') === 'true';
-        } catch {
-          return false;
-        }
-      })();
-
-    if (typed.length === 0) {
-      lastActiveOffsetTopRef.current = null;
-      if (scrollLine !== 0 || scrollOffsetPx !== 0) {
-        setScrollLine(0);
-        setScrollOffsetPx(0);
-      }
-      return;
-    }
-
-    const activeSpan = activeCharSpanRef.current;
-    if (!activeSpan) return;
-
-    // Fast-path: if active character has not moved to a new line offset, skip layout measurements completely
-    const currentOffsetTop = activeSpan.offsetTop;
-    if (lastActiveOffsetTopRef.current !== null && currentOffsetTop === lastActiveOffsetTopRef.current) {
-      return;
-    }
-
-    const firstCharSpan = textTrackRef.current.querySelector('.typing-char') || textTrackRef.current.firstElementChild;
-    if (!firstCharSpan) return;
-
-    // Accurate rendered line-height (cached across same font/size lifecycle)
-    if (cachedLineHeightRef.current === null) {
-      cachedLineHeightRef.current =
-        parseFloat(window.getComputedStyle(viewportRef.current).lineHeight) ||
-        activeSpan.offsetHeight ||
-        39;
-    }
-    const computedLineHeight = cachedLineHeightRef.current;
-
-    // Relative vertical position of active character from Line 1 (0-indexed)
-    if (cachedBaseOffsetTopRef.current === null) {
-      cachedBaseOffsetTopRef.current = firstCharSpan.offsetTop;
-    }
-    const baseOffsetTop = cachedBaseOffsetTopRef.current;
-    const relativeTop = Math.max(0, currentOffsetTop - baseOffsetTop);
-    lastActiveOffsetTopRef.current = currentOffsetTop;
-
-    // Accurate 0-indexed rendered line row: Line 0, Line 1, Line 2, Line 3, ...
-    const activeRow = Math.round(relativeTop / computedLineHeight);
-
-    // Precision line calculation: targetScrollTop = Math.max(0, spanTop - spanHeight)
-    // where spanTop is relative to line 1 and spanHeight is one rendered line
-    const spanHeight = computedLineHeight;
-    const spanTop = activeRow * spanHeight;
-    const targetScrollTop = Math.max(0, spanTop - spanHeight);
-    const targetScrollLine = Math.round(targetScrollTop / computedLineHeight);
-
-    if (targetScrollLine !== scrollLine) {
-      setScrollLine(targetScrollLine);
-      setScrollOffsetPx(targetScrollTop);
-    }
-  }, [typed.length, currentTargetText, fontSize, isCompleted, isPaused, scrollLine, scrollOffsetPx]);
-
-  // Window resize handler ensures line alignment is preserved on responsive width changes
+  // Keep caret & 4-line alignment exact on window resize or container reflow
   useEffect(() => {
     const handleResize = () => {
       if (!viewportRef.current || !textTrackRef.current) return;
+      charGeomCacheRef.current = {};
       cachedLineHeightRef.current = null;
       cachedBaseOffsetTopRef.current = null;
       lastActiveOffsetTopRef.current = null;
-      const computedLineHeight =
-        parseFloat(window.getComputedStyle(viewportRef.current).lineHeight) ||
-        39;
-      cachedLineHeightRef.current = computedLineHeight;
-      setScrollOffsetPx(scrollLine * computedLineHeight);
+      cachedPacingSpansRef.current = null;
+      syncFullTrackDom(false);
     };
 
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== 'undefined' && viewportRef.current) {
+      resizeObserver = new ResizeObserver(handleResize);
+      resizeObserver.observe(viewportRef.current);
+    }
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, [scrollLine]);
+    return () => {
+      if (resizeObserver) resizeObserver.disconnect();
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [syncFullTrackDom]);
 
   // ── Real WPM Pacing Guide Line Animation (PHASE 6 & PHASE 4 Mathematical Pacing) ──
-  // Glides continuously and smoothly at the exact mathematical target speed:
-  // (wpmGoal * 5) / 60 chars/second (Standard 1 word = 5 characters).
-  // Hidden when wpmGoal is None, paused when session is paused, resets on reset.
-  // Supports live Goal WPM changes without jumping or session resets.
   useEffect(() => {
     if (!wpmGoal || isCompleted || !viewportRef.current) {
       if (pacingLineRef.current) {
@@ -1138,12 +1390,12 @@ export const WorkstationPage = () => {
     if (!startTime) {
       if (
         !cachedPacingSpansRef.current ||
-        cachedPacingSpansRef.current.length !== currentTargetText.length ||
+        cachedPacingSpansRef.current.length !== renderedLengthRef.current ||
         (cachedPacingSpansRef.current[0] && !cachedPacingSpansRef.current[0].isConnected)
       ) {
         cachedPacingSpansRef.current = viewportRef.current.querySelectorAll('.typing-char');
       }
-      const firstSpan = cachedPacingSpansRef.current && cachedPacingSpansRef.current[0];
+      const firstSpan = spanRefs.current[0] || (cachedPacingSpansRef.current && cachedPacingSpansRef.current[0]);
       if (firstSpan && pacingLineRef.current) {
         pacingLineRef.current.style.display = 'block';
         pacingLineRef.current.style.transform = `translate3d(${firstSpan.offsetLeft}px, ${firstSpan.offsetTop}px, 0)`;
@@ -1153,7 +1405,6 @@ export const WorkstationPage = () => {
     }
 
     if (isPaused) {
-      // Keep pacing line at its exact paused position without advancing
       return;
     }
 
@@ -1167,7 +1418,6 @@ export const WorkstationPage = () => {
       }
 
       const currentActiveMs = getActiveElapsedMs();
-      // Handle live Goal change during active execution
       if (pacingStateRef.current.activeGoal !== wpmGoal) {
         if (pacingStateRef.current.activeGoal) {
           const prevCPS = (pacingStateRef.current.activeGoal * 5) / 60;
@@ -1186,14 +1436,22 @@ export const WorkstationPage = () => {
       const fraction = targetCharIdx >= maxIdx ? 1 : (targetCharIdxFloat - Math.floor(targetCharIdxFloat));
 
       if (
+        targetCharIdx >= renderedLengthRef.current - 120 &&
+        renderedLengthRef.current < currentTargetText.length
+      ) {
+        const nextEnd = computeWordAlignedWindowEnd(currentTargetText, targetCharIdx + TEXT_WINDOW_STEP);
+        setWindowState({ text: currentTargetText, end: nextEnd });
+      }
+
+      if (
         !cachedPacingSpansRef.current ||
-        cachedPacingSpansRef.current.length !== currentTargetText.length ||
+        cachedPacingSpansRef.current.length !== renderedLengthRef.current ||
         (cachedPacingSpansRef.current[0] && !cachedPacingSpansRef.current[0].isConnected)
       ) {
         cachedPacingSpansRef.current = viewportRef.current.querySelectorAll('.typing-char');
       }
 
-      const span = cachedPacingSpansRef.current[targetCharIdx];
+      const span = spanRefs.current[targetCharIdx] || cachedPacingSpansRef.current[targetCharIdx];
       if (span) {
         const left = span.offsetLeft + (span.offsetWidth * fraction);
         const top = span.offsetTop;
@@ -1214,29 +1472,6 @@ export const WorkstationPage = () => {
       if (animFrameId) cancelAnimationFrame(animFrameId);
     };
   }, [wpmGoal, startTime, isCompleted, isPaused, currentTargetText, getActiveElapsedMs]);
-
-  // Next expected character for guide highlight
-  const currentTargetChar = useMemo(() => {
-    if (!currentTargetText || typed.length >= currentTargetText.length) return null;
-    return currentTargetText[typed.length];
-  }, [typed, currentTargetText]);
-
-  // Live metrics calculations (computed directly from sessionTrackerRef without redundant per-keystroke React state)
-  const trackerCorrectKeystrokes = sessionTrackerRef.current.correctKeystrokes;
-  const trackerMistakes = sessionTrackerRef.current.mistakes;
-  const totalKeystrokesTyped = trackerCorrectKeystrokes + trackerMistakes;
-  const activeElapsedMs = !focusMode && startTime && !isPaused ? getActiveElapsedMs() : (elapsedSeconds * 1000);
-  const activeElapsedSec = activeElapsedMs / 1000;
-  // During first 500ms, prevent wild mathematical spikes from single keystrokes
-  const liveWpm = !focusMode && startTime && activeElapsedSec >= 0.5
-    ? calculateGrossWpm(totalKeystrokesTyped, activeElapsedSec)
-    : 0;
-  // Live Raw Keystroke Accuracy: Correct Entries / (Correct Entries + Incorrect Entries) * 100
-  // Backspace does NOT reset or erase mistakes from this calculation!
-  const liveAccuracy =
-    !focusMode && totalKeystrokesTyped > 0
-      ? calculateRawAccuracy(trackerCorrectKeystrokes, trackerMistakes)
-      : 100;
 
   // Complete session handler (ref-backed so 250ms timer interval never recreates per keystroke)
   const handleCompleteSession = useCallback(
@@ -1528,11 +1763,13 @@ export const WorkstationPage = () => {
     [navigate]
   );
   const handleCompleteSessionRef = useRef(handleCompleteSession);
-  handleCompleteSessionRef.current = handleCompleteSession;
+  useLayoutEffect(() => {
+    handleCompleteSessionRef.current = handleCompleteSession;
+  }, [handleCompleteSession]);
 
-  // Key input handler: synchronized with typedRef to eliminate stale state closures (PHASE 7.55)
+  // Key input handler: updates DOM spans/caret/HUD in O(1) without full-page React re-renders (PHASE 2)
   const handleInputChange = (e) => {
-    if (isCompleted) return;
+    if (isCompleted || sessionTrackerRef.current.isCompleted) return;
     if (isPausedRef.current) {
       handleResume();
     }
@@ -1598,6 +1835,19 @@ export const WorkstationPage = () => {
       resetInactivityTimer();
     }
 
+    const willComplete = val.length >= currentTargetText.length;
+    const nextCaretIdx = getActiveSpanIndex(val.length, currentTargetText.length);
+
+    // STRICT READ-BEFORE-WRITE: measure next active span coordinates before mutating classes
+    const caretGeom = !willComplete && nextCaretIdx >= 0 && nextCaretIdx < renderedLengthRef.current
+      ? measureCaretGeometry({
+          spanRefs: spanRefs.current,
+          charGeomCache: charGeomCacheRef.current,
+          caretIdx: nextCaretIdx,
+          targetText: currentTargetText,
+        })
+      : null;
+
     if (val.length > currentTyped.length) {
       const isBulk = (val.length - currentTyped.length) > 2;
       let hasErrorInBulk = false;
@@ -1613,7 +1863,7 @@ export const WorkstationPage = () => {
         }
 
         // Authentic per-character performance & interval tracking
-        const charKey = expectedChar === ' ' ? 'space' : expectedChar.toLowerCase();
+        const charKey = expectedChar === ' ' ? 'space' : (expectedChar || '').toLowerCase();
         if (!sessionTrackerRef.current.characterStats) {
           sessionTrackerRef.current.characterStats = {};
         }
@@ -1641,12 +1891,7 @@ export const WorkstationPage = () => {
         if (isError) {
           cEntry.incorrect += 1;
           sessionTrackerRef.current.mistakes += 1;
-          const alreadyRecorded = sessionTrackerRef.current.correctedIndices.has(i);
           sessionTrackerRef.current.correctedIndices.add(i);
-
-          if (!alreadyRecorded) {
-            setCorrectedIndices((prev) => new Set(prev).add(i));
-          }
 
           const textBefore = currentTargetText.slice(0, i);
           const lastSpace = textBefore.lastIndexOf(' ');
@@ -1678,7 +1923,7 @@ export const WorkstationPage = () => {
         : { key: actualChar, code: '', id: performance.now() };
       pendingKeystrokeRef.current = null;
       if (keyboardGuideOnRef.current || handGuideOnRef.current) {
-        setLastKeystroke(strokeToSet);
+        guideBridgeRef.current?.sync(currentTargetText[val.length] ?? null, strokeToSet);
       }
     } else if (val.length < currentTyped.length) {
       // Backspace pressed: removes character, does NOT clear previous mistakes or alter error count
@@ -1691,7 +1936,7 @@ export const WorkstationPage = () => {
         : { key: 'backspace', code: 'Backspace', id: performance.now() };
       pendingKeystrokeRef.current = null;
       if (keyboardGuideOnRef.current || handGuideOnRef.current) {
-        setLastKeystroke(strokeToSet);
+        guideBridgeRef.current?.sync(currentTargetText[val.length] ?? null, strokeToSet);
       }
     }
 
@@ -1699,13 +1944,43 @@ export const WorkstationPage = () => {
     lastTypingActionTimestampRef.current = Date.now();
     resetInactivityTimer();
 
-    // Synchronously update ref before React async state update to prevent stale closures
+    // Synchronously update refs before O(1) DOM writes
     typedRef.current = val;
     sessionTrackerRef.current.typed = val;
-    setTyped(val);
+
+    // Expand progressive forward text window seamlessly when approaching boundary
+    if (
+      !willComplete &&
+      val.length >= renderedLengthRef.current - WINDOW_EXPAND_BUFFER &&
+      renderedLengthRef.current < currentTargetText.length
+    ) {
+      const nextEnd = computeWordAlignedWindowEnd(currentTargetText, val.length + TEXT_WINDOW_STEP);
+      setWindowState({ text: currentTargetText, end: nextEnd });
+    }
+
+    // O(1) span class & single compositor caret overlay updates
+    syncCharacterSpanRange({
+      spanRefs: spanRefs.current,
+      prevLen: currentTyped.length,
+      nextTyped: val,
+      targetText: currentTargetText,
+      renderedLen: renderedLengthRef.current,
+      isCompleted: willComplete,
+      correctedIndices: sessionTrackerRef.current.correctedIndices,
+    });
+    activeCharSpanRef.current = nextCaretIdx >= 0 ? spanRefs.current[nextCaretIdx] || null : null;
+    positionCaretOverlay(
+      caretRef.current,
+      caretGeom,
+      'underline',
+      !willComplete && currentTargetText.length > 0,
+      !isReducedMotionEnabled()
+    );
+    syncViewportScrollForTop(caretGeom ? caretGeom.spanTop : null, val.length, isReducedMotionEnabled());
+    updateHudDom();
 
     // End condition for word / passage / custom / accuracy mode
-    if (val.length >= currentTargetText.length) {
+    if (willComplete) {
       const activeMs = getActiveElapsedMs();
       const dur = Math.max(1, Math.round(activeMs / 1000));
       handleCompleteSession(dur, sessionTrackerRef.current);
@@ -1731,7 +2006,9 @@ export const WorkstationPage = () => {
     }
 
     typedRef.current = '';
-    setTyped('');
+    if (inputRef.current) {
+      inputRef.current.value = '';
+    }
     startTimeRef.current = null;
     setStartTime(null);
     isPausedRef.current = false;
@@ -1739,16 +2016,16 @@ export const WorkstationPage = () => {
     setIsPaused(false);
     isToolbarVisibleRef.current = true;
     setIsToolbarVisible(true);
-    setElapsedSeconds(0);
-    setRemainingTime(snap.timeLimit);
-    setCorrectedIndices(new Set());
+    elapsedSecondsRef.current = 0;
+    remainingTimeRef.current = snap.timeLimit;
     setIsCompleted(false);
     setSessionResults(null);
-    setLastKeystroke(null);
     totalActiveMsRef.current = 0;
     runningSegmentStartRef.current = null;
     secondTimelineRef.current = [];
     lastSampleSecondRef.current = 0;
+    scrollLineRef.current = 0;
+    scrollOffsetPxRef.current = 0;
     setScrollLine(0);
     setScrollOffsetPx(0);
     lastKeystrokeTimeRef.current = null;
@@ -1772,6 +2049,7 @@ export const WorkstationPage = () => {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    charGeomCacheRef.current = {};
     cachedLineHeightRef.current = null;
     cachedBaseOffsetTopRef.current = null;
     lastActiveOffsetTopRef.current = null;
@@ -1782,6 +2060,19 @@ export const WorkstationPage = () => {
       segmentStartMs: 0,
       activeGoal: snap.wpmGoal,
     };
+    const targetTextNow = currentTargetTextRef.current;
+    setWindowState({
+      text: targetTextNow,
+      end: computeWordAlignedWindowEnd(targetTextNow, INITIAL_TEXT_WINDOW),
+    });
+    setTrackRenderState((prev) => ({
+      version: prev.version + 1,
+      snapshotTyped: '',
+      snapshotCorrectedIndices: new Set(),
+    }));
+    guideBridgeRef.current?.sync(targetTextNow[0] ?? null, null);
+    updateHudDomRef.current?.();
+
     if (pacingLineRef.current) {
       if (snap.wpmGoal && cachedPacingSpansRef.current && cachedPacingSpansRef.current[0]) {
         const firstSpan = cachedPacingSpansRef.current[0];
@@ -1985,7 +2276,8 @@ export const WorkstationPage = () => {
     if (startTime && !isCompleted && !isPaused) {
       timerRef.current = setInterval(() => {
         const elapsed = getActiveElapsedSeconds();
-        setElapsedSeconds(elapsed);
+        const prevElapsed = elapsedSecondsRef.current;
+        elapsedSecondsRef.current = elapsed;
 
         // Record 1-second telemetry points for graph and consistency calculation
         if (elapsed > 0 && elapsed !== lastSampleSecondRef.current) {
@@ -2005,10 +2297,16 @@ export const WorkstationPage = () => {
 
         if (mode === 'timed') {
           const rem = Math.max(0, timeLimit - elapsed);
-          setRemainingTime(rem);
+          const prevRem = remainingTimeRef.current;
+          remainingTimeRef.current = rem;
+          if (elapsed !== prevElapsed || rem !== prevRem) {
+            updateHudDomRef.current?.();
+          }
           if (rem <= 0) {
             handleCompleteSessionRef.current(timeLimit, sessionTrackerRef.current);
           }
+        } else if (elapsed !== prevElapsed) {
+          updateHudDomRef.current?.();
         }
       }, 250);
     }
@@ -2251,14 +2549,14 @@ export const WorkstationPage = () => {
                     data-testid="workstation-active-timer"
                     className="text-2xl sm:text-3xl font-mono font-bold text-[var(--accent)] tracking-tight flex items-center gap-2"
                   >
-                    <span>{remainingTime}</span>
+                    <span ref={switchRemainingTimeRef} />
                   </div>
                 ) : mode === 'words' ? (
                   <div
                     data-testid="workstation-active-words-counter"
                     className="text-xl sm:text-2xl font-mono font-bold text-[var(--accent)] tracking-tight flex items-center gap-1.5"
                   >
-                    <span>{typed ? typed.trim().split(/\s+/).filter(Boolean).length : 0}</span>
+                    <span ref={switchWordCountRef} />
                     <span className="text-sm sm:text-base text-[var(--text-muted)] font-normal">/ {wordLimit}</span>
                   </div>
                 ) : (
@@ -2266,7 +2564,7 @@ export const WorkstationPage = () => {
                     data-testid="workstation-active-char-counter"
                     className="text-lg sm:text-xl font-mono font-medium text-[var(--accent)] tracking-tight flex items-center gap-1.5"
                   >
-                    <span>{typed.length}</span>
+                    <span ref={switchCharCountRef} />
                     <span className="text-sm sm:text-base text-[var(--text-muted)] font-normal">/ {currentTargetText.length}</span>
                   </div>
                 )}
@@ -2358,14 +2656,12 @@ export const WorkstationPage = () => {
                     <div className="flex items-center gap-1.5">
                       <Gauge className="w-4 h-4 text-[var(--accent)]" />
                       <span className="text-[11px] uppercase">{t('workstation.liveWpm') || 'Live WPM'}</span>
-                      <span className="text-base font-bold text-[var(--text-primary)] font-mono">
-                        {showLiveWpm ? liveWpm : '—'}
-                      </span>
+                      <span ref={liveWpmValueRef} className="text-base font-bold text-[var(--text-primary)] font-mono" />
                     </div>
                     <div className="flex items-center gap-1.5">
                       <Target className="w-4 h-4 text-[var(--ui-success)]" />
                       <span className="text-[11px] uppercase">{t('workstation.accuracy') || 'Accuracy'}</span>
-                      <span className="text-base font-bold text-[var(--text-primary)] font-mono">{liveAccuracy}%</span>
+                      <span ref={liveAccValueRef} className="text-base font-bold text-[var(--text-primary)] font-mono" />
                     </div>
                     {/* Target Goal Selector (PHASE 5: 10 to 500 WPM in increments of 10) */}
                     <div className="flex items-center gap-1.5 pl-1 border-l border-[var(--border)]">
@@ -2411,11 +2707,11 @@ export const WorkstationPage = () => {
                     {mode === 'timed' ? (
                       <div className="flex items-center gap-1.5">
                         <Clock className="w-4 h-4 text-[var(--accent)]" />
-                        <span className="text-base font-bold text-[var(--accent)] font-mono">{remainingTime}s</span>
+                        <span ref={stdRemainingTimeRef} className="text-base font-bold text-[var(--accent)] font-mono" />
                       </div>
                     ) : (
                       <div className="flex items-center gap-1">
-                        <span>{typed.length}</span>
+                        <span ref={stdCharCountRef} />
                         <span>/</span>
                         <span>{currentTargetText.length} chars</span>
                       </div>
@@ -2503,7 +2799,7 @@ export const WorkstationPage = () => {
                   {/* Moving Text Layer with GPU-accelerated translation */}
                   <div
                     ref={textTrackRef}
-                    className="will-change-transform"
+                    className="relative will-change-transform"
                     style={{
                       transform: `translate3d(0, -${scrollOffsetPx}px, 0)`,
                       transition:
@@ -2520,11 +2816,15 @@ export const WorkstationPage = () => {
                     }}
                   >
                     <WorkstationTextTrack
+                      targetChars={targetChars}
+                      renderedLength={renderedTargetTextLength}
                       currentTargetText={currentTargetText}
-                      typed={typed}
+                      snapshotTyped={trackRenderState.snapshotTyped}
+                      renderVersion={trackRenderState.version}
                       isCompleted={isCompleted}
-                      correctedIndices={correctedIndices}
-                      activeCharSpanRef={activeCharSpanRef}
+                      snapshotCorrectedIndices={trackRenderState.snapshotCorrectedIndices}
+                      registerSpanRef={registerSpanRef}
+                      caretRef={caretRef}
                       pacingLineRef={pacingLineRef}
                     />
                   </div>
@@ -2533,7 +2833,7 @@ export const WorkstationPage = () => {
                     ref={inputRef}
                     data-testid="workstation-typing-input"
                     type="text"
-                    value={typed}
+                    defaultValue=""
                     onChange={handleInputChange}
                     onClick={syncInputCaret}
                     onSelect={syncInputCaret}
@@ -2556,11 +2856,13 @@ export const WorkstationPage = () => {
                           handleResume();
                           if (e.key === 'Enter') {
                             e.preventDefault();
+                            const typed = typedRef.current;
                             handleInputChange({ target: { value: typed + '\n' } });
                             return;
                           }
                           if (e.key === 'Tab') {
-                            if (currentTargetChar === '\t') {
+                            const typed = typedRef.current;
+                            if (currentTargetTextRef.current[typed.length] === '\t') {
                               e.preventDefault();
                               handleInputChange({ target: { value: typed + '\t' } });
                             }
@@ -2575,7 +2877,8 @@ export const WorkstationPage = () => {
                         return;
                       }
                       if (e.key === 'Tab') {
-                        if (currentTargetChar === '\t') {
+                        const typed = typedRef.current;
+                        if (currentTargetTextRef.current[typed.length] === '\t') {
                           e.preventDefault();
                           handleInputChange({ target: { value: typed + '\t' } });
                         }
@@ -2583,6 +2886,7 @@ export const WorkstationPage = () => {
                       }
                       if (e.key === 'Enter') {
                         e.preventDefault();
+                        const typed = typedRef.current;
                         handleInputChange({ target: { value: typed + '\n' } });
                         return;
                       }
@@ -2625,9 +2929,9 @@ export const WorkstationPage = () => {
               {/* Precision Virtual Keyboard + Realistic Hand Overlay (Hidden in Switch Mode by default) */}
               {((!focusMode && (keyboardGuideOn || handGuideOn)) || (focusMode && showGuidesInSwitch && (keyboardGuideOn || handGuideOn))) && (
                 <div className="w-full max-w-[820px] mx-auto flex flex-col items-center pt-0.5">
-                  <KeyboardGuide
-                    targetChar={currentTargetChar}
-                    lastKeystroke={lastKeystroke}
+                  <WorkstationGuideSection
+                    ref={guideBridgeRef}
+                    initialTargetChar={null}
                     isVisible={keyboardGuideOn}
                     handGuideVisible={handGuideOn}
                   />

@@ -124,8 +124,16 @@ describe('KEYFLOW — Precision Line-by-Line Auto-Scroll Contract', () => {
   describe('4. Session State & Responsiveness Integration', () => {
     it('skips scroll triggers when typing session is paused or completed', () => {
       assert.ok(
-        workstationContent.includes('if (!viewportRef.current || isCompleted || isPaused) return;'),
-        'Auto-scroll skips during paused or completed states'
+        workstationContent.includes('if (!viewportRef.current || !textTrackRef.current || sessionSnapshotRef.current.isCompleted) return;'),
+        'Auto-scroll skips during completed state'
+      );
+      assert.ok(
+        workstationContent.includes('if (isCompleted || sessionTrackerRef.current.isCompleted) return;'),
+        'Typing input and scroll path skip when session is completed'
+      );
+      assert.ok(
+        workstationContent.includes('if (isPausedRef.current) {'),
+        'Typing while paused routes through explicit resume path before scrolling'
       );
     });
 

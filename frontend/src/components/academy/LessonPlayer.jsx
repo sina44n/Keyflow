@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useImperativeHandle, forwardRef } from 'react';
 import {
-  RotateCcw, ArrowRight, ArrowLeft,
+  RotateCcw, ArrowLeft,
   Keyboard, Hand,
   Zap, Target, Flame, Clock, ChevronDown,
 } from 'lucide-react';
@@ -21,7 +21,6 @@ import { getAuthoritativeFingerForChar } from '../../utils/touchTypingMap';
 import { SoundSelector } from '../common/SoundSelector';
 import { useKeyboardSound } from '../../context/SoundContext';
 import {
-  getCharacterFeedback,
   countCorrectChars,
   calculateGrossWpm,
   calculateRawAccuracy,
@@ -37,145 +36,134 @@ import {
   isReducedMotionPreferred,
 } from '../../utils/fourLineScroll';
 import { useUniversalTypingFocus } from '../../utils/useUniversalTypingFocus';
+import {
+  INITIAL_TEXT_WINDOW,
+  TEXT_WINDOW_STEP,
+  WINDOW_EXPAND_BUFFER,
+  computeWordAlignedWindowEnd,
+  getActiveSpanIndex,
+  measureCaretGeometry,
+  resolveSpanVisualState,
+  syncCharacterSpanElement,
+  syncCharacterSpanRange,
+  positionCaretOverlay,
+} from '../../utils/typingDomRenderer';
 
-// ── MEMOIZED WORD COMPONENT (Isolates 98% of passage from per-keystroke reconciliation) ──
+const LESSON_WORD_BASE_CLASS = 'inline-block px-1 py-0.5 -my-0.5 rounded-md border';
+const LESSON_WORD_IDLE_CLASS = `${LESSON_WORD_BASE_CLASS} border-transparent`;
+const LESSON_WORD_ACTIVE_CLASS = `${LESSON_WORD_BASE_CLASS} border-[var(--accent,#FF1744)]/50 bg-[color-mix(in_srgb,var(--accent,#FF1744)_15%,transparent)] shadow-[0_0_16px_rgba(255,23,68,0.3)]`;
+
+const LessonCharSpan = React.memo(function LessonCharSpan({
+  index,
+  char,
+  className,
+  isCurrent,
+  status,
+  registerSpanRef,
+}) {
+  const bindRef = useCallback(
+    (el) => {
+      registerSpanRef(index, el);
+    },
+    [index, registerSpanRef]
+  );
+
+  return (
+    <span
+      ref={bindRef}
+      className={className}
+      style={isCurrent ? { color: 'var(--text-primary)' } : undefined}
+      data-char-status={status}
+    >
+      {char}
+    </span>
+  );
+});
+
+// ── MEMOIZED WORD COMPONENT (Single DOM span per char, zero geometry shifts, imperative O(1) active state) ──
 const LessonWord = React.memo(
   function LessonWord({
     word,
-    typed,
+    snapshotTyped,
     targetText,
     isCompleted,
-    correctedIndices,
-    activeCharSpanRef,
+    snapshotCorrectedIndices,
+    registerSpanRef,
+    registerWordRef,
   }) {
-    const currentTypedIndex = typed.length;
-    const isCurrentWord =
-      currentTypedIndex >= word.startIndex &&
-      currentTypedIndex <= word.endIndex &&
-      !isCompleted;
+    const bindWord = useCallback(
+      (el) => {
+        if (!word.isSpace) {
+          registerWordRef(word.tokenIdx, el);
+        }
+      },
+      [word.isSpace, word.tokenIdx, registerWordRef]
+    );
 
     if (word.isSpace) {
       return (
         <span className="inline">
-          {word.text.split('').map((sp, spIdx) => {
+          {word.chars.map((sp, spIdx) => {
             const absoluteIdx = word.startIndex + spIdx;
-            const feedback = getCharacterFeedback(absoluteIdx, typed, targetText, isCompleted, correctedIndices);
-            const isCurrent = absoluteIdx === currentTypedIndex && !isCompleted;
-            let spCls = 'char-untyped opacity-40';
-            if (feedback.isTyped) {
-              spCls = feedback.className;
-            }
+            const visual = resolveSpanVisualState(
+              absoluteIdx,
+              snapshotTyped,
+              targetText,
+              isCompleted,
+              snapshotCorrectedIndices,
+              true
+            );
             return (
-              <span
-                key={spIdx}
-                ref={isCurrent ? activeCharSpanRef : null}
-                className={`inline ${spCls} typing-char`}
-              >
-                {' '}
-              </span>
+              <LessonCharSpan
+                key={absoluteIdx}
+                index={absoluteIdx}
+                char={sp === ' ' ? ' ' : sp}
+                className={visual.className}
+                isCurrent={visual.isCurrent}
+                status={visual.status}
+                registerSpanRef={registerSpanRef}
+              />
             );
           })}
         </span>
       );
     }
 
+    const currentTypedIndex = snapshotTyped.length;
+    const isCurrentWord =
+      currentTypedIndex >= word.startIndex &&
+      currentTypedIndex <= word.endIndex &&
+      !isCompleted;
+
     return (
       <span
-        className={`inline-block relative rounded-md transition-all duration-100 ${
-          isCurrentWord
-            ? 'px-1.5 py-0.5 -my-0.5 mx-0.5 border border-[var(--accent,#FF1744)]/50 bg-[color-mix(in_srgb,var(--accent,#FF1744)_15%,transparent)] shadow-[0_0_16px_rgba(255,23,68,0.3)]'
-            : 'border border-transparent'
-        }`}
+        ref={bindWord}
+        className={isCurrentWord ? LESSON_WORD_ACTIVE_CLASS : LESSON_WORD_IDLE_CLASS}
       >
-        {word.text.split('').map((char, charIdx) => {
+        {word.chars.map((char, charIdx) => {
           const charAbsoluteIdx = word.startIndex + charIdx;
-          const feedback = getCharacterFeedback(charAbsoluteIdx, typed, targetText, isCompleted, correctedIndices);
-          const isAtCaret = feedback.isCurrent;
-          const isCurrent =
-            (charAbsoluteIdx === currentTypedIndex && !isCompleted) ||
-            (charAbsoluteIdx === targetText.length - 1 && currentTypedIndex >= targetText.length);
-
+          const visual = resolveSpanVisualState(
+            charAbsoluteIdx,
+            snapshotTyped,
+            targetText,
+            isCompleted,
+            snapshotCorrectedIndices,
+            false
+          );
           return (
-            <span
-              key={charIdx}
-              ref={isCurrent ? activeCharSpanRef : null}
-              className="relative inline typing-char"
-            >
-              {/* Blinking vertical cursor */}
-              {isAtCaret && (
-                <span
-                  className="absolute -left-[1px] top-[10%] bottom-[10%] w-[2px] rounded-full animate-pulse z-10"
-                  style={{
-                    background: 'var(--accent, #FF1744)',
-                    boxShadow: '0 0 8px var(--accent, #FF1744)',
-                  }}
-                />
-              )}
-              <span
-                className={feedback.className}
-                style={{
-                  fontWeight: feedback.isTyped || isCurrentWord ? '500' : '400',
-                }}
-              >
-                {char}
-              </span>
-            </span>
+            <LessonCharSpan
+              key={charAbsoluteIdx}
+              index={charAbsoluteIdx}
+              char={char}
+              className={visual.className}
+              isCurrent={visual.isCurrent}
+              status={visual.status}
+              registerSpanRef={registerSpanRef}
+            />
           );
         })}
-        {/* Blinking cursor at end of word if completely typed */}
-        {currentTypedIndex === word.endIndex && isCurrentWord && (
-          <span
-            className="inline-block w-[2px] h-[1.2em] align-middle ml-0.5 rounded-full animate-pulse"
-            style={{
-              background: 'var(--accent, #FF1744)',
-              boxShadow: '0 0 8px var(--accent, #FF1744)',
-            }}
-          />
-        )}
       </span>
     );
-  },
-  (prev, next) => {
-    // If targetText, completion state, or active ref identity changes, re-render
-    if (prev.targetText !== next.targetText) return false;
-    if (prev.isCompleted !== next.isCompleted) return false;
-    if (prev.word !== next.word) return false;
-    if (prev.activeCharSpanRef !== next.activeCharSpanRef) return false;
-
-    const start = prev.word.startIndex;
-    const end = prev.word.endIndex;
-    const prevLen = prev.typed.length;
-    const nextLen = next.typed.length;
-
-    // Boundary buffer for active caret & word highlight transitions
-    const buffer = 1;
-    const isPrevNear = prevLen >= start - buffer && prevLen <= end + buffer;
-    const isNextNear = nextLen >= start - buffer && nextLen <= end + buffer;
-
-    // Re-render word if typing was in or has moved into this word
-    if (isPrevNear || isNextNear) return false;
-
-    // Both positions strictly before this word (still completely untyped) -> skip
-    if (prevLen < start - buffer && nextLen < start - buffer) {
-      return true;
-    }
-
-    // Both positions strictly after this word (completed in past)
-    if (prevLen > end + buffer && nextLen > end + buffer) {
-      if (prev.typed.slice(start, end) !== next.typed.slice(start, end)) {
-        return false;
-      }
-      if (prev.correctedIndices !== next.correctedIndices) {
-        for (let i = start; i < end; i++) {
-          if (prev.correctedIndices?.has(i) !== next.correctedIndices?.has(i)) {
-            return false;
-          }
-        }
-      }
-      return true;
-    }
-
-    return false;
   }
 );
 
@@ -303,13 +291,14 @@ const LessonNavbar = React.memo(function LessonNavbar({
   );
 });
 
-// ── MEMOIZED PROGRESS BAR ────────────────────────────────────────────────────
+// ── MEMOIZED PROGRESS BAR (Ref-updated width/percentage on keystrokes -> zero React re-renders) ──
 const LessonProgressBar = React.memo(function LessonProgressBar({
   stageId,
   lessonNum,
   lessonId,
   unitLabel,
-  progressPercent,
+  progressTextRef,
+  progressFillRef,
 }) {
   return (
     <div className="w-full mb-6 sm:mb-8">
@@ -317,9 +306,10 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
         <span className="text-[11px] font-mono tracking-widest uppercase font-semibold text-[var(--text-muted,#64748b)]">
           STAGE {stageId || 1} · LEVEL {lessonNum} ({lessonId}) · {unitLabel || 'WORD ACCURACY'}
         </span>
-        <span className="text-xs font-mono font-bold text-[var(--accent,#FF1744)]">
-          {progressPercent}%
-        </span>
+        <span
+          ref={progressTextRef}
+          className="text-xs font-mono font-bold text-[var(--accent,#FF1744)]"
+        />
       </div>
 
       <div
@@ -327,11 +317,12 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
         style={{ height: '3px' }}
       >
         <div
+          ref={progressFillRef}
           className="h-full rounded-full transition-all duration-150"
           style={{
-            width: `${progressPercent}%`,
+            width: '0%',
             background: 'var(--accent, #FF1744)',
-            boxShadow: progressPercent > 0 ? '0 0 10px var(--accent, #FF1744)' : 'none',
+            boxShadow: 'none',
           }}
         />
       </div>
@@ -339,41 +330,37 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
   );
 });
 
-// ── MEMOIZED 4-STAT METRIC ROW ───────────────────────────────────────────────
+// ── MEMOIZED 4-STAT METRIC ROW (Zero per-keystroke React commits) ────────────
 const LessonMetricStrip = React.memo(function LessonMetricStrip({
-  wpm,
-  accuracy,
-  streak,
-  timeDisplay,
+  wpmRef,
+  accuracyRef,
+  streakRef,
+  timeRef,
   t,
 }) {
   const stats = [
     {
       icon: Zap,
       label: t('common.wpm'),
-      value: wpm,
-      color: 'var(--text-primary)',
+      valueRef: wpmRef,
       iconColor: 'var(--accent, #FF1744)',
     },
     {
       icon: Target,
       label: t('common.accuracy'),
-      value: `${accuracy}%`,
-      color: 'var(--text-primary)',
+      valueRef: accuracyRef,
       iconColor: '#F59E0B',
     },
     {
       icon: Flame,
       label: t('common.streak'),
-      value: streak,
-      color: 'var(--text-primary)',
+      valueRef: streakRef,
       iconColor: '#F97316',
     },
     {
       icon: Clock,
       label: t('common.time'),
-      value: timeDisplay,
-      color: 'var(--text-primary)',
+      valueRef: timeRef,
       iconColor: '#38BDF8',
     },
   ];
@@ -396,9 +383,10 @@ const LessonMetricStrip = React.memo(function LessonMetricStrip({
                 {stat.label}
               </span>
             </div>
-            <div className="text-lg sm:text-2xl md:text-3xl font-mono font-medium tracking-tight text-[var(--text-primary)]">
-              {stat.value}
-            </div>
+            <div
+              ref={stat.valueRef}
+              className="text-lg sm:text-2xl md:text-3xl font-mono font-medium tracking-tight text-[var(--text-primary)]"
+            />
           </div>
         );
       })}
@@ -406,31 +394,44 @@ const LessonMetricStrip = React.memo(function LessonMetricStrip({
   );
 });
 
-// ── MEMOIZED KEYBOARD + HAND GUIDE SECTION ───────────────────────────────────
-const LessonKeyboardSection = React.memo(function LessonKeyboardSection({
-  targetChar,
-  lastKeystroke,
-  keyboardGuideOn,
-  handGuideOn,
-}) {
-  return (
-    <div className="w-full min-w-0 flex items-center justify-center">
-      <div className="relative w-full max-w-[820px]">
-        <CapsLockNotification
-          className="left-1 sm:left-2 -top-8 sm:-top-9"
-          id="lesson-capslock-notification"
-          data-testid="lesson-capslock-notification"
-        />
-        <KeyboardGuide
-          targetChar={targetChar}
-          lastKeystroke={lastKeystroke}
-          isVisible={keyboardGuideOn}
-          handGuideVisible={handGuideOn}
-        />
+// ── ISOLATED KEYBOARD + HAND GUIDE BRIDGE ────────────────────────────────────
+const LessonKeyboardSection = React.memo(
+  forwardRef(function LessonKeyboardSection({ initialTargetChar, keyboardGuideOn, handGuideOn }, ref) {
+    const [guideState, setGuideState] = useState(() => ({
+      targetChar: initialTargetChar,
+      lastKeystroke: null,
+    }));
+
+    const sync = useCallback((targetChar, lastKeystroke = null) => {
+      setGuideState((prev) => {
+        if (prev.targetChar === targetChar && prev.lastKeystroke === lastKeystroke) {
+          return prev;
+        }
+        return { targetChar, lastKeystroke };
+      });
+    }, []);
+
+    useImperativeHandle(ref, () => ({ sync }), [sync]);
+
+    return (
+      <div className="w-full min-w-0 flex items-center justify-center">
+        <div className="relative w-full max-w-[820px]">
+          <CapsLockNotification
+            className="left-1 sm:left-2 -top-8 sm:-top-9"
+            id="lesson-capslock-notification"
+            data-testid="lesson-capslock-notification"
+          />
+          <KeyboardGuide
+            targetChar={guideState.targetChar ?? initialTargetChar}
+            lastKeystroke={guideState.lastKeystroke}
+            isVisible={keyboardGuideOn}
+            handGuideVisible={handGuideOn}
+          />
+        </div>
       </div>
-    </div>
-  );
-});
+    );
+  })
+);
 
 // ── MEMOIZED DUAL PILL GUIDE TOGGLES & MOTIVATIONAL FOOTER ───────────────────
 const LessonFooterToggles = React.memo(function LessonFooterToggles({
@@ -586,32 +587,43 @@ export const LessonPlayer = ({
   // ── Guide preferences ────────────────────────────────────────────────────
   const [keyboardGuideOn, setKeyboardGuideOn] = useState(() => getGuidePreferences().keyboardGuide);
   const keyboardGuideOnRef = useRef(keyboardGuideOn);
-  keyboardGuideOnRef.current = keyboardGuideOn;
   const [handGuideOn, setHandGuideOn] = useState(() => getGuidePreferences().handGuide);
   const handGuideOnRef = useRef(handGuideOn);
-  handGuideOnRef.current = handGuideOn;
 
-  // ── Typing state (transient per-keystroke metrics kept in refs to avoid multi-setter render churn) ──
-  const [typed, setTyped] = useState('');
+  // ── Typing state & DOM refs (decoupled per-keystroke updates; zero full-page commits while typing) ──
   const [startTime, setStartTime] = useState(null);
   const startTimeRef = useRef(null);
-  startTimeRef.current = startTime;
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [correctedIndices, setCorrectedIndices] = useState(() => new Set());
+  const elapsedSecondsRef = useRef(0);
   const correctedIndicesRef = useRef(new Set());
   const [isCompleted, setIsCompleted] = useState(false);
+  const isCompletedRef = useRef(false);
   const { playClick } = useKeyboardSound();
   const [completedResult, setCompletedResult] = useState(null);
-  const [lastKeystroke, setLastKeystroke] = useState(null);
 
   const viewportRef = useRef(null);
   const textTrackRef = useRef(null);
   const activeCharSpanRef = useRef(null);
+  const spanRefs = useRef([]);
+  const wordElRefs = useRef([]);
+  const caretRef = useRef(null);
+  const charGeomCacheRef = useRef({});
+  const lastActiveWordIdxRef = useRef(-1);
+  const renderedLengthRef = useRef(0);
+
+  const progressTextRef = useRef(null);
+  const progressFillRef = useRef(null);
+  const wpmMetricRef = useRef(null);
+  const accuracyMetricRef = useRef(null);
+  const streakMetricRef = useRef(null);
+  const timeMetricRef = useRef(null);
+  const guideBridgeRef = useRef(null);
+
   const [scrollLine, setScrollLine] = useState(0);
   const scrollLineRef = useRef(0);
-  scrollLineRef.current = scrollLine;
   const [scrollOffsetPx, setScrollOffsetPx] = useState(0);
+  const scrollOffsetPxRef = useRef(0);
   const [isMultiLine, setIsMultiLine] = useState(false);
+  const isMultiLineRef = useRef(false);
   const cachedLineHeightRef = useRef(null);
   const cachedBaseOffsetTopRef = useRef(null);
   const lastActiveOffsetTopRef = useRef(null);
@@ -631,9 +643,18 @@ export const LessonPlayer = ({
   });
   const charStatsRef = useRef({});
   const lastKeystrokeTimeRef = useRef(null);
-  const typedRef = useRef(typed);
-  typedRef.current = typed;
+  const typedRef = useRef('');
   const pendingKeystrokeRef = useRef(null);
+
+  const [trackRenderState, setTrackRenderState] = useState(() => ({
+    version: 0,
+    snapshotTyped: '',
+    snapshotCorrectedIndices: new Set(),
+  }));
+  const [windowState, setWindowState] = useState(() => ({
+    text: '',
+    end: INITIAL_TEXT_WINDOW,
+  }));
 
   // Authoritative active typing duration tracking (excludes idle periods & tab blur)
   const totalActiveMsRef = useRef(0);
@@ -641,35 +662,48 @@ export const LessonPlayer = ({
   const lastTypingActionRef = useRef(null);
 
   const targetText = lesson?.exerciseText ?? '';
+  const targetTextRef = useRef(targetText);
+  const lessonDomHelpersRef = useRef({
+    syncActiveWordHighlight: () => {},
+    syncLessonScrollForTop: () => {},
+    updateLessonHudDom: () => {},
+    syncFullLessonDom: () => {},
+  });
 
-  // ── Derived metrics ──────────────────────────────────────────────────────
-  const currentTargetChar = useMemo(() => {
-    if (!targetText || typed.length >= targetText.length) return null;
-    return targetText[typed.length];
-  }, [typed.length, targetText]);
+  const updateLessonHudDom = useCallback(() => {
+    const m = lessonMetricsRef.current;
+    const totalValid = (m.correctStrokes + m.mistakes) > 0
+      ? (m.correctStrokes + m.mistakes)
+      : (m.totalStrokes || 0);
+    const secs = elapsedSecondsRef.current;
+    const wpmVal = startTimeRef.current && secs >= 0.5 ? calculateGrossWpm(totalValid, secs) : 0;
+    const accVal = (m.correctStrokes + m.mistakes) > 0
+      ? calculateRawAccuracy(m.correctStrokes, m.mistakes)
+      : 100;
+    const tText = targetTextRef.current;
+    const pct = tText ? Math.min(100, Math.round((typedRef.current.length / tText.length) * 100)) : 0;
+    const timeStr = `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
 
-  const metricsSnap = lessonMetricsRef.current;
-  const totalValidStrokes = (metricsSnap.correctStrokes + metricsSnap.mistakes) > 0
-    ? (metricsSnap.correctStrokes + metricsSnap.mistakes)
-    : (metricsSnap.totalStrokes || 0);
-  const currentWpm = startTime && elapsedSeconds >= 0.5 ? calculateGrossWpm(totalValidStrokes, elapsedSeconds) : 0;
-  // Live Raw Keystroke Accuracy: Correct Entries / (Correct Entries + Incorrect Entries) * 100
-  // Backspace does NOT reset or erase mistakes from this calculation!
-  const currentAccuracy = (metricsSnap.correctStrokes + metricsSnap.mistakes) > 0
-    ? calculateRawAccuracy(metricsSnap.correctStrokes, metricsSnap.mistakes)
-    : 100;
-  const currentStreak = metricsSnap.streak;
-  const progressPercent = targetText ? Math.min(100, Math.round((typed.length / targetText.length) * 100)) : 0;
-
-  const timeDisplay = `${String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:${String(elapsedSeconds % 60).padStart(2, '0')}`;
+    if (wpmMetricRef.current) wpmMetricRef.current.textContent = String(wpmVal);
+    if (accuracyMetricRef.current) accuracyMetricRef.current.textContent = `${accVal}%`;
+    if (streakMetricRef.current) streakMetricRef.current.textContent = String(m.streak);
+    if (timeMetricRef.current) timeMetricRef.current.textContent = timeStr;
+    if (progressTextRef.current) progressTextRef.current.textContent = `${pct}%`;
+    if (progressFillRef.current) {
+      progressFillRef.current.style.width = `${pct}%`;
+      progressFillRef.current.style.boxShadow = pct > 0 ? '0 0 10px var(--accent, #FF1744)' : 'none';
+    }
+  }, []);
 
   // ── Reset ────────────────────────────────────────────────────────────────
   const handleReset = useCallback(() => {
     typedRef.current = '';
-    setTyped('');
+    if (inputRef.current) {
+      inputRef.current.value = '';
+    }
     setStartTime(null);
     startTimeRef.current = null;
-    setElapsedSeconds(0);
+    elapsedSecondsRef.current = 0;
     lessonMetricsRef.current = {
       totalStrokes: 0,
       correctStrokes: 0,
@@ -679,16 +713,19 @@ export const LessonPlayer = ({
       maxStreak: 0,
     };
     correctedIndicesRef.current = new Set();
-    setCorrectedIndices(new Set());
     streakRef.current = 0;
     charStatsRef.current = {};
     lastKeystrokeTimeRef.current = null;
+    isCompletedRef.current = false;
     setIsCompleted(false);
     setCompletedResult(null);
-    setLastKeystroke(null);
     pendingKeystrokeRef.current = null;
+    scrollLineRef.current = 0;
+    scrollOffsetPxRef.current = 0;
     setScrollLine(0);
     setScrollOffsetPx(0);
+    charGeomCacheRef.current = {};
+    lastActiveWordIdxRef.current = -1;
     cachedLineHeightRef.current = null;
     cachedBaseOffsetTopRef.current = null;
     lastActiveOffsetTopRef.current = null;
@@ -702,8 +739,21 @@ export const LessonPlayer = ({
     }
     completionFiredRef.current = false;
     clearInterval(timerRef.current);
+
+    const tText = targetTextRef.current;
+    setWindowState({
+      text: tText,
+      end: computeWordAlignedWindowEnd(tText, INITIAL_TEXT_WINDOW),
+    });
+    setTrackRenderState((prev) => ({
+      version: prev.version + 1,
+      snapshotTyped: '',
+      snapshotCorrectedIndices: new Set(),
+    }));
+    guideBridgeRef.current?.sync(tText[0] ?? null, null);
+    updateLessonHudDom();
     setTimeout(() => { if (inputRef.current) inputRef.current.focus(); }, 50);
-  }, []);
+  }, [updateLessonHudDom]);
 
   // Universal Typing Input Focus: immediate typing readiness without requiring a click
   useUniversalTypingFocus({
@@ -712,7 +762,7 @@ export const LessonPlayer = ({
     disabled: isCompleted || Boolean(completedResult),
     onKeystroke: (k) => {
       if (keyboardGuideOnRef.current || handGuideOnRef.current) {
-        setLastKeystroke(k);
+        guideBridgeRef.current?.sync(targetTextRef.current[typedRef.current.length] ?? null, k);
       }
     },
     onDirectInput: (val) => handleInputChange({ target: { value: val } }),
@@ -754,27 +804,279 @@ export const LessonPlayer = ({
     }
   }, []);
 
+  // ── Parse words & O(1) index tables for fixed-geometry passage rendering ─
+  const { words, charToWordIdx, isSpaceChar } = useMemo(() => {
+    if (!targetText) return { words: [], charToWordIdx: [], isSpaceChar: [] };
+    const tokens = [];
+    const wordMap = new Int32Array(targetText.length);
+    wordMap.fill(-1);
+    const spaceFlags = new Uint8Array(targetText.length);
+    let currentIndex = 0;
+    const parts = targetText.split(/(\s+)/);
+
+    parts.forEach((part) => {
+      if (!part) return;
+      const isSpace = /^\s+$/.test(part);
+      const startIndex = currentIndex;
+      const endIndex = startIndex + part.length;
+      const tokenIdx = tokens.length;
+      tokens.push({
+        text: part,
+        chars: part.split(''),
+        isSpace,
+        tokenIdx,
+        startIndex,
+        endIndex,
+        key: `${startIndex}-${part}`,
+      });
+      for (let i = startIndex; i < endIndex; i++) {
+        wordMap[i] = isSpace ? -1 : tokenIdx;
+        if (isSpace) spaceFlags[i] = 1;
+      }
+      if (isSpace && tokenIdx > 0 && !tokens[tokenIdx - 1].isSpace) {
+        wordMap[startIndex] = tokenIdx - 1;
+      }
+      currentIndex = endIndex;
+    });
+    return { words: tokens, charToWordIdx: wordMap, isSpaceChar: spaceFlags };
+  }, [targetText]);
+
+  const activeWindowEnd =
+    windowState.text === targetText
+      ? windowState.end
+      : computeWordAlignedWindowEnd(targetText, INITIAL_TEXT_WINDOW);
+
+  const renderedWords = useMemo(() => {
+    if (activeWindowEnd >= targetText.length) return words;
+    return words.filter((w) => w.startIndex < activeWindowEnd);
+  }, [words, activeWindowEnd, targetText.length]);
+
+  const renderedTextLength = renderedWords.length
+    ? renderedWords[renderedWords.length - 1].endIndex
+    : 0;
+
+  const wordLayoutRef = useRef({ charToWordIdx: [], isSpaceChar: [] });
+
+  const registerSpanRef = useCallback((idx, el) => {
+    spanRefs.current[idx] = el || null;
+  }, []);
+
+  const registerWordRef = useCallback((wordIdx, el) => {
+    wordElRefs.current[wordIdx] = el || null;
+  }, []);
+
+  const syncActiveWordHighlight = useCallback((cursorIdx, completed) => {
+    const nextWordIdx = !completed && cursorIdx >= 0 && cursorIdx < wordLayoutRef.current.charToWordIdx.length
+      ? wordLayoutRef.current.charToWordIdx[cursorIdx]
+      : -1;
+    const prevWordIdx = lastActiveWordIdxRef.current;
+    if (prevWordIdx !== nextWordIdx) {
+      if (prevWordIdx >= 0 && wordElRefs.current[prevWordIdx]) {
+        wordElRefs.current[prevWordIdx].className = LESSON_WORD_IDLE_CLASS;
+      }
+      if (nextWordIdx >= 0 && wordElRefs.current[nextWordIdx]) {
+        wordElRefs.current[nextWordIdx].className = LESSON_WORD_ACTIVE_CLASS;
+      }
+      lastActiveWordIdxRef.current = nextWordIdx;
+    }
+  }, []);
+
+  const syncLessonScrollForTop = useCallback((activeSpanTop, typedLen, prefersReduced) => {
+    void prefersReduced;
+    if (!viewportRef.current || !textTrackRef.current) return;
+
+    if (!isMultiLineRef.current || isCompletedRef.current) {
+      if (!isMultiLineRef.current && (scrollLineRef.current !== 0 || scrollOffsetPxRef.current !== 0)) {
+        scrollLineRef.current = 0;
+        scrollOffsetPxRef.current = 0;
+        setScrollLine(0);
+        setScrollOffsetPx(0);
+        lastActiveRowRef.current = 0;
+      }
+      return;
+    }
+
+    if (typedLen === 0) {
+      lastActiveOffsetTopRef.current = null;
+      lastActiveRowRef.current = 0;
+      if (scrollLineRef.current !== 0 || scrollOffsetPxRef.current !== 0) {
+        scrollLineRef.current = 0;
+        scrollOffsetPxRef.current = 0;
+        setScrollLine(0);
+        setScrollOffsetPx(0);
+      }
+      if (viewportRef.current.scrollTop !== 0) {
+        viewportRef.current.scrollTop = 0;
+      }
+      return;
+    }
+
+    if (activeSpanTop === null || activeSpanTop === undefined) return;
+    if (lastActiveOffsetTopRef.current !== null && activeSpanTop === lastActiveOffsetTopRef.current) {
+      return;
+    }
+
+    const firstCharSpan = spanRefs.current[0] || textTrackRef.current.querySelector('.typing-char') || textTrackRef.current.firstElementChild;
+    if (!firstCharSpan) return;
+
+    if (cachedLineHeightRef.current === null) {
+      cachedLineHeightRef.current =
+        parseFloat(window.getComputedStyle(viewportRef.current).lineHeight) ||
+        firstCharSpan.offsetHeight ||
+        44;
+    }
+    const computedLineHeight = cachedLineHeightRef.current;
+
+    if (cachedBaseOffsetTopRef.current === null) {
+      cachedBaseOffsetTopRef.current = firstCharSpan.offsetTop;
+    }
+    const baseTop = cachedBaseOffsetTopRef.current;
+    const activeRow = calculateActiveRow({ top: activeSpanTop }, { top: baseTop }, computedLineHeight);
+    lastActiveOffsetTopRef.current = activeSpanTop;
+
+    if (lastActiveRowRef.current !== null && activeRow === lastActiveRowRef.current) {
+      return;
+    }
+
+    lastActiveRowRef.current = activeRow;
+    const { targetScrollTop, scrollLine: targetLine } = calculateViewportScroll(activeRow, computedLineHeight);
+
+    if (targetLine !== scrollLineRef.current || targetScrollTop !== scrollOffsetPxRef.current) {
+      scrollLineRef.current = targetLine;
+      scrollOffsetPxRef.current = targetScrollTop;
+      setScrollLine(targetLine);
+      setScrollOffsetPx(targetScrollTop);
+    }
+
+    if (viewportRef.current.scrollTop !== 0) {
+      viewportRef.current.scrollTop = 0;
+    }
+  }, []);
+
+  const syncFullLessonDom = useCallback(
+    (animateCaret = false) => {
+      const tText = targetTextRef.current;
+      const renderedLen = renderedLengthRef.current;
+      const curTyped = typedRef.current;
+      const completed = isCompletedRef.current;
+      const spans = spanRefs.current;
+      const spaceFlags = wordLayoutRef.current.isSpaceChar;
+
+      const activeIdx = getActiveSpanIndex(curTyped.length, tText.length);
+      const canShowCaret = !completed && renderedLen > 0 && activeIdx >= 0 && activeIdx < renderedLen;
+      const caretGeom = canShowCaret
+        ? measureCaretGeometry({
+            spanRefs: spans,
+            charGeomCache: charGeomCacheRef.current,
+            caretIdx: activeIdx,
+            targetText: tText,
+            preferPrevWordEdge: true,
+            fallbackLineHeight: cachedLineHeightRef.current || 44,
+          })
+        : null;
+
+      for (let i = 0; i < renderedLen; i++) {
+        syncCharacterSpanElement(
+          spans[i],
+          i,
+          curTyped,
+          tText,
+          completed,
+          correctedIndicesRef.current,
+          Boolean(spaceFlags[i])
+        );
+      }
+      activeCharSpanRef.current = activeIdx >= 0 ? spans[activeIdx] || null : null;
+      syncActiveWordHighlight(curTyped.length, completed);
+      positionCaretOverlay(
+        caretRef.current,
+        caretGeom,
+        'bar',
+        canShowCaret,
+        animateCaret && !isReducedMotionPreferred()
+      );
+      syncLessonScrollForTop(caretGeom ? caretGeom.spanTop : null, curTyped.length, isReducedMotionPreferred());
+      updateLessonHudDom();
+    },
+    [syncActiveWordHighlight, syncLessonScrollForTop, updateLessonHudDom]
+  );
+
+  useLayoutEffect(() => {
+    keyboardGuideOnRef.current = keyboardGuideOn;
+    handGuideOnRef.current = handGuideOn;
+    startTimeRef.current = startTime;
+    isCompletedRef.current = isCompleted;
+    scrollLineRef.current = scrollLine;
+    scrollOffsetPxRef.current = scrollOffsetPx;
+    isMultiLineRef.current = isMultiLine;
+    targetTextRef.current = targetText;
+    renderedLengthRef.current = renderedTextLength;
+    wordLayoutRef.current = { charToWordIdx, isSpaceChar };
+    lessonDomHelpersRef.current = {
+      syncActiveWordHighlight,
+      syncLessonScrollForTop,
+      updateLessonHudDom,
+      syncFullLessonDom,
+    };
+
+    if (spanRefs.current.length > renderedTextLength) {
+      spanRefs.current.length = renderedTextLength;
+    }
+
+    if (!isCompleted) {
+      syncFullLessonDom(false);
+    } else {
+      positionCaretOverlay(caretRef.current, null, 'bar', false, false);
+    }
+
+    if (keyboardGuideOn || handGuideOn) {
+      guideBridgeRef.current?.sync(targetText[typedRef.current.length] ?? null, null);
+    }
+  }, [
+    keyboardGuideOn,
+    handGuideOn,
+    startTime,
+    isCompleted,
+    scrollLine,
+    scrollOffsetPx,
+    isMultiLine,
+    targetText,
+    renderedTextLength,
+    charToWordIdx,
+    isSpaceChar,
+    trackRenderState,
+    syncActiveWordHighlight,
+    syncLessonScrollForTop,
+    updateLessonHudDom,
+    syncFullLessonDom,
+  ]);
+
   // ── Timer ────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (startTime && !isCompleted) {
       timerRef.current = setInterval(() => {
         const runningMs = runningSegmentStartRef.current ? (Date.now() - runningSegmentStartRef.current) : 0;
         const totalMs = totalActiveMsRef.current + runningMs;
-        setElapsedSeconds(Math.max(1, Math.floor(totalMs / 1000)));
+        const nextElapsed = Math.max(1, Math.floor(totalMs / 1000));
+        if (nextElapsed !== elapsedSecondsRef.current) {
+          elapsedSecondsRef.current = nextElapsed;
+          updateLessonHudDom();
+        }
       }, 500);
     } else {
       clearInterval(timerRef.current);
     }
     return () => clearInterval(timerRef.current);
-  }, [startTime, isCompleted]);
+  }, [startTime, isCompleted, updateLessonHudDom]);
 
   useEffect(() => {
     if (inputRef.current) inputRef.current.focus();
   }, []);
 
-  // Measure total visual lines when text loads or container resizes
+  // Measure total visual lines when text loads or container resizes (O(1) endpoint reads)
   const measureVisualLines = useCallback(() => {
     if (!viewportRef.current || !textTrackRef.current) return;
+    charGeomCacheRef.current = {};
     cachedLineHeightRef.current = null;
     cachedBaseOffsetTopRef.current = null;
     lastActiveOffsetTopRef.current = null;
@@ -785,35 +1087,44 @@ export const LessonPlayer = ({
       44;
     cachedLineHeightRef.current = computedLineHeight;
 
-    const allChars = textTrackRef.current.querySelectorAll('.typing-char');
+    const firstEl = spanRefs.current[0];
+    const lastIdx = renderedLengthRef.current - 1;
+    const lastEl = lastIdx >= 0 ? spanRefs.current[lastIdx] : null;
     let totalLines = 1;
-    if (allChars.length > 0) {
-      const first = allChars[0].getBoundingClientRect();
-      const last = allChars[allChars.length - 1].getBoundingClientRect();
-      totalLines = calculateTotalVisualLines(first, last, computedLineHeight);
+    if (firstEl && lastEl) {
+      totalLines = calculateTotalVisualLines(
+        { top: firstEl.offsetTop },
+        { top: lastEl.offsetTop },
+        computedLineHeight
+      );
+    } else {
+      const allChars = textTrackRef.current.querySelectorAll('.typing-char');
+      if (allChars.length > 0) {
+        const first = allChars[0].getBoundingClientRect();
+        const last = allChars[allChars.length - 1].getBoundingClientRect();
+        totalLines = calculateTotalVisualLines(first, last, computedLineHeight);
+      }
     }
 
-    setIsMultiLine(totalLines > 4);
+    const nextMultiLine = totalLines > 4;
+    isMultiLineRef.current = nextMultiLine;
+    setIsMultiLine(nextMultiLine);
   }, []);
 
   useEffect(() => {
     measureVisualLines();
     if (!textTrackRef.current) return;
 
-    let resizeObserver = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => {
-        measureVisualLines();
-      });
-      resizeObserver.observe(textTrackRef.current);
-    }
-
     const handleResize = () => {
       measureVisualLines();
-      if (cachedLineHeightRef.current) {
-        setScrollOffsetPx(scrollLineRef.current * cachedLineHeightRef.current);
-      }
+      lessonDomHelpersRef.current.syncFullLessonDom(false);
     };
+
+    let resizeObserver = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(handleResize);
+      resizeObserver.observe(textTrackRef.current);
+    }
 
     window.addEventListener('resize', handleResize);
     return () => {
@@ -821,76 +1132,6 @@ export const LessonPlayer = ({
       window.removeEventListener('resize', handleResize);
     };
   }, [targetText, measureVisualLines]);
-
-  // ── Precision 4-Line Rendered-Line Auto-Scrolling (Workstation Reused) ────
-  // Viewport strictly displays exactly 4 visual lines when text exceeds 4 lines.
-  // When active typing progresses into the 3rd visible line (lineIndex >= 2),
-  // smoothly translate the text track upward by exactly 1 line height so the active
-  // line moves to the 2nd visible position (index 1), revealing the next upcoming line.
-  useEffect(() => {
-    if (!viewportRef.current || !textTrackRef.current) return;
-
-    if (!isMultiLine || isCompleted) {
-      if (!isMultiLine && (scrollLine !== 0 || scrollOffsetPx !== 0)) {
-        setScrollLine(0);
-        setScrollOffsetPx(0);
-        lastActiveRowRef.current = 0;
-      }
-      return;
-    }
-
-    if (typed.length === 0) {
-      lastActiveOffsetTopRef.current = null;
-      lastActiveRowRef.current = 0;
-      if (scrollLine !== 0 || scrollOffsetPx !== 0) {
-        setScrollLine(0);
-        setScrollOffsetPx(0);
-      }
-      if (viewportRef.current.scrollTop !== 0) {
-        viewportRef.current.scrollTop = 0;
-      }
-      return;
-    }
-
-    const activeSpan = activeCharSpanRef.current;
-    if (!activeSpan) return;
-
-    const firstCharSpan = textTrackRef.current.querySelector('.typing-char') || textTrackRef.current.firstElementChild;
-    if (!firstCharSpan) return;
-
-    if (cachedLineHeightRef.current === null) {
-      cachedLineHeightRef.current =
-        parseFloat(window.getComputedStyle(viewportRef.current).lineHeight) ||
-        activeSpan.offsetHeight ||
-        44;
-    }
-    const computedLineHeight = cachedLineHeightRef.current;
-
-    // Invariant coordinate difference across nested inline-block words
-    const activeRect = activeSpan.getBoundingClientRect();
-    const firstRect = firstCharSpan.getBoundingClientRect();
-
-    const activeRow = calculateActiveRow(activeRect, firstRect, computedLineHeight);
-
-    // Fast-path: if active character has not moved to a new row, skip redundant calculations
-    if (lastActiveRowRef.current !== null && activeRow === lastActiveRowRef.current) {
-      return;
-    }
-
-    lastActiveRowRef.current = activeRow;
-    lastActiveOffsetTopRef.current = activeSpan.offsetTop;
-
-    const { targetScrollTop, scrollLine: targetLine } = calculateViewportScroll(activeRow, computedLineHeight);
-
-    if (targetLine !== scrollLine || targetScrollTop !== scrollOffsetPx) {
-      setScrollLine(targetLine);
-      setScrollOffsetPx(targetScrollTop);
-    }
-
-    if (viewportRef.current.scrollTop !== 0) {
-      viewportRef.current.scrollTop = 0;
-    }
-  }, [typed.length, isCompleted, scrollLine, scrollOffsetPx, isMultiLine]);
 
   // ── Input handler (batched via refs to avoid double-render on keydown + per-keystroke closure recreation) ──
   const handleInputKeyDown = useCallback((e) => {
@@ -914,6 +1155,7 @@ export const LessonPlayer = ({
     const value = e.target.value;
     const currentTyped = typedRef.current;
     const now = Date.now();
+    const spaceFlags = wordLayoutRef.current.isSpaceChar;
 
     if (!startTimeRef.current && value.length > 0) {
       startTimeRef.current = now;
@@ -929,11 +1171,63 @@ export const LessonPlayer = ({
       lastTypingActionRef.current = now;
     }
 
+    const willComplete = value.length >= targetText.length;
+    const nextCaretIdx = getActiveSpanIndex(value.length, targetText.length);
+
+    // STRICT READ-BEFORE-WRITE: measure next caret position before mutating any span/word class
+    const caretGeom = !willComplete && nextCaretIdx >= 0 && nextCaretIdx < renderedLengthRef.current
+      ? measureCaretGeometry({
+          spanRefs: spanRefs.current,
+          charGeomCache: charGeomCacheRef.current,
+          caretIdx: nextCaretIdx,
+          targetText,
+          preferPrevWordEdge: true,
+          fallbackLineHeight: cachedLineHeightRef.current || 44,
+        })
+      : null;
+
+    const applyVisualTransition = (prevLen, nextVal, completedFlag, guideStroke) => {
+      typedRef.current = nextVal;
+
+      if (
+        !completedFlag &&
+        nextVal.length >= renderedLengthRef.current - WINDOW_EXPAND_BUFFER &&
+        renderedLengthRef.current < targetText.length
+      ) {
+        const nextEnd = computeWordAlignedWindowEnd(targetText, nextVal.length + TEXT_WINDOW_STEP);
+        setWindowState({ text: targetText, end: nextEnd });
+      }
+
+      syncCharacterSpanRange({
+        spanRefs: spanRefs.current,
+        prevLen,
+        nextTyped: nextVal,
+        targetText,
+        renderedLen: renderedLengthRef.current,
+        isCompleted: completedFlag,
+        correctedIndices: correctedIndicesRef.current,
+        isSpaceFn: (idx) => Boolean(spaceFlags[idx]),
+      });
+      activeCharSpanRef.current = nextCaretIdx >= 0 ? spanRefs.current[nextCaretIdx] || null : null;
+      lessonDomHelpersRef.current.syncActiveWordHighlight(nextVal.length, completedFlag);
+      positionCaretOverlay(
+        caretRef.current,
+        caretGeom,
+        'bar',
+        !completedFlag,
+        !isReducedMotionPreferred()
+      );
+      lessonDomHelpersRef.current.syncLessonScrollForTop(caretGeom ? caretGeom.spanTop : null, nextVal.length, isReducedMotionPreferred());
+      lessonDomHelpersRef.current.updateLessonHudDom();
+
+      if (guideStroke && (keyboardGuideOnRef.current || handGuideOnRef.current)) {
+        guideBridgeRef.current?.sync(targetText[nextVal.length] ?? null, guideStroke);
+      }
+    };
+
     if (value.length < currentTyped.length) {
       // Backspace pressed: removes character, does NOT clear previous mistakes or alter error count
       const count = currentTyped.length - value.length;
-      typedRef.current = value;
-      setTyped(value);
       playClick(false);
       lastKeystrokeTimeRef.current = performance.now();
       streakRef.current = 0;
@@ -943,9 +1237,7 @@ export const LessonPlayer = ({
         ? pendingKeystrokeRef.current
         : { key: 'backspace', code: 'Backspace', id: performance.now() };
       pendingKeystrokeRef.current = null;
-      if (keyboardGuideOnRef.current || handGuideOnRef.current) {
-        setLastKeystroke(strokeToSet);
-      }
+      applyVisualTransition(currentTyped.length, value, false, strokeToSet);
       return;
     }
 
@@ -953,10 +1245,9 @@ export const LessonPlayer = ({
     let runningMistakes = lessonMetricsRef.current.mistakes;
     let addedStrokes = 0;
     let lastKey = '';
-    const newMistakeIndices = [];
     const isBulkInput = (value.length - currentTyped.length) > 2;
 
-    for (let i = currentTyped.length; i < value.length; i++) {
+    for (let i = currentTyped.length; i < value.length && i < targetText.length; i++) {
       const char = value[i];
       const expected = targetText[i];
       const isMatch = char === expected;
@@ -964,7 +1255,7 @@ export const LessonPlayer = ({
       addedStrokes += 1;
 
       // Authentic per-character performance & interval tracking
-      const charKey = expected === ' ' ? 'space' : expected.toLowerCase();
+      const charKey = expected === ' ' ? 'space' : (expected || '').toLowerCase();
       if (!charStatsRef.current[charKey]) {
         charStatsRef.current[charKey] = {
           char: expected,
@@ -995,23 +1286,12 @@ export const LessonPlayer = ({
         cEntry.incorrect += 1;
         streakRef.current = 0;
         runningMistakes += 1;
-        if (!correctedIndicesRef.current.has(i)) {
-          correctedIndicesRef.current.add(i);
-          newMistakeIndices.push(i);
-        }
+        correctedIndicesRef.current.add(i);
         if (!isBulkInput) playClick(true);
       }
     }
     if (isBulkInput && addedStrokes > 0) {
       playClick(runningMistakes > lessonMetricsRef.current.mistakes);
-    }
-
-    if (newMistakeIndices.length > 0) {
-      setCorrectedIndices(prev => {
-        const next = new Set(prev);
-        newMistakeIndices.forEach(idx => next.add(idx));
-        return next;
-      });
     }
 
     const currentStreakVal = streakRef.current;
@@ -1021,17 +1301,12 @@ export const LessonPlayer = ({
     lessonMetricsRef.current.correctStrokes = runningCorrectStrokes;
     lessonMetricsRef.current.mistakes = runningMistakes;
 
-    typedRef.current = value;
-    setTyped(value);
-
     const strokeToSet = pendingKeystrokeRef.current &&
       (pendingKeystrokeRef.current.key === lastKey || pendingKeystrokeRef.current.key?.toLowerCase() === lastKey?.toLowerCase())
       ? pendingKeystrokeRef.current
       : (addedStrokes > 0 ? { key: lastKey, code: '', id: performance.now() } : null);
     pendingKeystrokeRef.current = null;
-    if (strokeToSet && (keyboardGuideOnRef.current || handGuideOnRef.current)) {
-      setLastKeystroke(strokeToSet);
-    }
+    applyVisualTransition(currentTyped.length, value, willComplete, strokeToSet);
 
     // Completion check
     if (value.length >= targetText.length && !completionFiredRef.current) {
@@ -1273,29 +1548,6 @@ export const LessonPlayer = ({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [startTime, isCompleted]);
 
-  // ── Parse words for reference-matched passage rendering ──────────────────
-  const words = useMemo(() => {
-    if (!targetText) return [];
-    const tokens = [];
-    let currentIndex = 0;
-    const parts = targetText.split(/(\s+)/);
-
-    parts.forEach((part) => {
-      if (!part) return;
-      const startIndex = currentIndex;
-      const endIndex = startIndex + part.length;
-      tokens.push({
-        text: part,
-        isSpace: /^\s+$/.test(part),
-        startIndex,
-        endIndex,
-        key: `${startIndex}-${part}`,
-      });
-      currentIndex = endIndex;
-    });
-    return tokens;
-  }, [targetText]);
-
   if (!lesson) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[400px] gap-4">
@@ -1327,8 +1579,6 @@ export const LessonPlayer = ({
       />
     );
   }
-
-  const currentTypedIndex = typed.length;
 
   return (
     <div
@@ -1374,10 +1624,11 @@ export const LessonPlayer = ({
           lessonNum={lesson.lessonNum || lesson.levelNumber}
           lessonId={lesson.id}
           unitLabel={lesson.unitLabel}
-          progressPercent={progressPercent}
+          progressTextRef={progressTextRef}
+          progressFillRef={progressFillRef}
         />
 
-        {/* ── SEAMLESS FLOATING PASSAGE CANVAS (Active Word Highlight) ── */}
+        {/* ── SEAMLESS FLOATING PASSAGE CANVAS (Fixed-Geometry Pill + Single Compositor Caret) ── */}
         <div
           onClick={() => inputRef.current && inputRef.current.focus()}
           className={`relative w-full cursor-text mb-8 sm:mb-10 select-none transition-all duration-150 min-h-[140px] flex ${
@@ -1408,7 +1659,7 @@ export const LessonPlayer = ({
             <div
               ref={textTrackRef}
               data-testid="academy-text-track"
-              className={isMultiLine ? 'will-change-transform' : ''}
+              className={isMultiLine ? 'relative will-change-transform' : 'relative'}
               style={
                 isMultiLine
                   ? {
@@ -1420,15 +1671,31 @@ export const LessonPlayer = ({
                   : undefined
               }
             >
-              {words.map((word) => (
+              {/* Single GPU-composited vertical caret overlay (eliminates per-char DOM create/destroy + word push) */}
+              <span
+                ref={caretRef}
+                data-testid="academy-caret"
+                data-no-transition="true"
+                className="absolute top-0 left-0 w-[2px] rounded-full pointer-events-none z-10 animate-pulse"
+                style={{
+                  display: 'none',
+                  background: 'var(--accent, #FF1744)',
+                  boxShadow: '0 0 8px var(--accent, #FF1744)',
+                  willChange: 'transform, opacity',
+                }}
+                aria-hidden="true"
+              />
+
+              {renderedWords.map((word) => (
                 <LessonWord
                   key={word.key}
                   word={word}
-                  typed={typed}
+                  snapshotTyped={trackRenderState.snapshotTyped}
                   targetText={targetText}
                   isCompleted={isCompleted}
-                  correctedIndices={correctedIndices}
-                  activeCharSpanRef={activeCharSpanRef}
+                  snapshotCorrectedIndices={trackRenderState.snapshotCorrectedIndices}
+                  registerSpanRef={registerSpanRef}
+                  registerWordRef={registerWordRef}
                 />
               ))}
             </div>
@@ -1438,7 +1705,7 @@ export const LessonPlayer = ({
           <input
             ref={inputRef}
             type="text"
-            value={typed}
+            defaultValue=""
             onChange={handleInputChange}
             onKeyDown={handleInputKeyDown}
             disabled={isCompleted}
@@ -1455,17 +1722,17 @@ export const LessonPlayer = ({
 
         {/* ── 4-STAT METRIC ROW (Matching Reference Layout) ──────────── */}
         <LessonMetricStrip
-          wpm={currentWpm}
-          accuracy={currentAccuracy}
-          streak={currentStreak}
-          timeDisplay={timeDisplay}
+          wpmRef={wpmMetricRef}
+          accuracyRef={accuracyMetricRef}
+          streakRef={streakMetricRef}
+          timeRef={timeMetricRef}
           t={t}
         />
 
         {/* ── PRECISION ANSI 60% KEYBOARD + INTEGRATED HUMAN HANDS ──── */}
         <LessonKeyboardSection
-          targetChar={currentTargetChar}
-          lastKeystroke={lastKeystroke}
+          ref={guideBridgeRef}
+          initialTargetChar={null}
           keyboardGuideOn={keyboardGuideOn}
           handGuideOn={handGuideOn}
         />
