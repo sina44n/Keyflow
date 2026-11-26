@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { STAGE_META } from '../data/stageMeta';
+import { getStageUnitsFromIndex } from '../data/stageUnitsIndex';
 import {
-  STAGE_META,
-  getLessonMeta,
-  getStageUnits,
+  loadStageCurriculum,
+  getStageCurriculumCached,
+  getLessonCached,
+  buildLessonMeta,
   getNextLessonId,
-  getLesson,
-} from '../data/curriculumEngine';
+} from '../data/curriculumLoader';
 import {
   isStageUnlocked,
   isLessonUnlocked,
@@ -95,6 +97,14 @@ export const AcademyPage = ({ initialLevelId = 1, onExit }) => {
   const [placementModalOpen, setPlacementModalOpen] = useState(placementParam);
   const [exploreModalStage, setExploreModalStage] = useState(null);
   const stageMenuRef = useRef(null);
+  const [loadedStages, setLoadedStages] = useState(() => {
+    const initialStage = resolvedInitialStage || 1;
+    const cached = getStageCurriculumCached(initialStage);
+    return cached ? { [initialStage]: cached } : {};
+  });
+  const [stageLoadError, setStageLoadError] = useState(null);
+  const [stageRetryNonce, setStageRetryNonce] = useState(0);
+  const stageLoadSeqRef = useRef(0);
 
   // Persist active stage selection across browser reloads
   useEffect(() => {
@@ -135,8 +145,42 @@ export const AcademyPage = ({ initialLevelId = 1, onExit }) => {
 
   // Stage metadata & Units for active stage (70 units per stage x 10 lessons = 700 lessons)
   const activeStageMeta = STAGE_META[activeStageId - 1] || STAGE_META[0];
-  const stageUnits = useMemo(() => getStageUnits(activeStageId), [activeStageId]);
+  const stageUnits = useMemo(() => getStageUnitsFromIndex(activeStageId), [activeStageId]);
+  const activeStageLessons = loadedStages[activeStageId] || getStageCurriculumCached(activeStageId) || null;
+  const stageError = stageLoadError && stageLoadError.stageId === activeStageId ? stageLoadError.message : null;
+  const isStageLoading = view === VIEW.DASHBOARD && !activeStageLessons && !stageError;
   const currentUnit = stageUnits[activeUnit - 1] || stageUnits[0];
+
+  // Load ONLY the currently active stage chunk asynchronously for the Academy dashboard
+  useEffect(() => {
+    if (view !== VIEW.DASHBOARD || activeStageLessons || stageError) return undefined;
+
+    const reqSeq = ++stageLoadSeqRef.current;
+    let cancelled = false;
+
+    loadStageCurriculum(activeStageId)
+      .then((lessons) => {
+        if (cancelled || reqSeq !== stageLoadSeqRef.current) return;
+        setLoadedStages((prev) => ({ ...prev, [activeStageId]: lessons }));
+        setStageLoadError((prev) => (prev && prev.stageId === activeStageId ? null : prev));
+      })
+      .catch((err) => {
+        if (cancelled || reqSeq !== stageLoadSeqRef.current) return;
+        setStageLoadError({
+          stageId: activeStageId,
+          message: err?.message || `Failed to load Stage ${activeStageId} curriculum.`,
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [view, activeStageId, activeStageLessons, stageError, stageRetryNonce]);
+
+  const handleRetryStageLoad = useCallback(() => {
+    setStageLoadError((prev) => (prev && prev.stageId === activeStageId ? null : prev));
+    setStageRetryNonce((n) => n + 1);
+  }, [activeStageId]);
 
   // Global recommended next lesson across unlocked stages
   const recommended = useMemo(() => {
@@ -196,11 +240,12 @@ export const AcademyPage = ({ initialLevelId = 1, onExit }) => {
 
   // Generate lessons for the active view (10 lessons for unit, or 700 lessons if viewing all)
   const displayLessons = useMemo(() => {
-    if (!progress) return [];
+    if (!progress || !activeStageLessons) return [];
     if (viewAllLevels) {
       const all = [];
       for (let l = 1; l <= 700; l++) {
-        const meta = getLessonMeta(activeStageId, l);
+        const meta = buildLessonMeta(activeStageLessons[l - 1]);
+        if (!meta) continue;
         const record = getLessonRecord(activeStageId, l);
         const unlocked = isLessonUnlocked(activeStageId, l);
         const isNextUp = (recommended?.stageId === activeStageId && recommended?.lessonNum === l);
@@ -221,7 +266,8 @@ export const AcademyPage = ({ initialLevelId = 1, onExit }) => {
     const end = currentUnit.endLesson;
 
     for (let l = start; l <= end; l++) {
-      const meta = getLessonMeta(activeStageId, l);
+      const meta = buildLessonMeta(activeStageLessons[l - 1]);
+      if (!meta) continue;
       const record = getLessonRecord(activeStageId, l);
       const unlocked = isLessonUnlocked(activeStageId, l);
       const isNextUp = (recommended?.stageId === activeStageId && recommended?.lessonNum === l);
@@ -234,14 +280,14 @@ export const AcademyPage = ({ initialLevelId = 1, onExit }) => {
       });
     }
     return lessons;
-  }, [activeStageId, currentUnit, recommended, progress, viewAllLevels]);
+  }, [activeStageId, activeStageLessons, currentUnit, recommended, progress, viewAllLevels]);
 
   // Lesson selection handler
   const handleSelectLesson = useCallback((stageId, lessonNum) => {
     if (!isLessonUnlocked(stageId, lessonNum)) return;
-    const lesson = getLesson(stageId, lessonNum);
-    const resolvedStage = lesson ? lesson.stageId : stageId;
-    const resolvedNum = lesson ? lesson.levelNumber : lessonNum;
+    const cachedLesson = getLessonCached(stageId, lessonNum);
+    const resolvedStage = cachedLesson ? cachedLesson.stageId : stageId;
+    const resolvedNum = cachedLesson ? cachedLesson.levelNumber : lessonNum;
     setActiveStageId(resolvedStage);
     setActiveLessonNum(resolvedNum);
     setActiveUnit(Math.min(70, Math.ceil(resolvedNum / 10)));
@@ -535,6 +581,9 @@ export const AcademyPage = ({ initialLevelId = 1, onExit }) => {
             unitProgress={unitProgress}
             unlockedUnitCount={unlockedUnitCount}
             viewAllLevels={viewAllLevels}
+            isLoadingStage={isStageLoading}
+            stageError={stageError}
+            onRetryStage={handleRetryStageLoad}
           />
         </section>
       </div>

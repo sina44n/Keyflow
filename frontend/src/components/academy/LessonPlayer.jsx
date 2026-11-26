@@ -9,7 +9,12 @@ import { KeyboardGuide } from './KeyboardGuide';
 import { AcademyResultsScreen } from './AcademyResultsScreen';
 import { ThemeSwitcher } from '../common/ThemeSwitcher';
 import { CapsLockNotification } from '../common/CapsLockNotification';
-import { getLesson } from '../../data/curriculumEngine';
+import { StickmanLoader } from '../common/StickmanLoader';
+import {
+  loadStageCurriculum,
+  getLessonCached,
+  prefetchStageCurriculum,
+} from '../../data/curriculumLoader';
 import {
   recordLessonResult, calculateStars,
   getGuidePreferences, saveGuidePreferences,
@@ -563,10 +568,12 @@ export const LessonPlayer = ({
   stage: legacyStage,
 }) => {
   const { t } = useI18n();
-  // ── Resolve lesson data ──────────────────────────────────────────────────
-  const lesson = useMemo(() => {
+  // ── Resolve lesson data from stage cache or async stage chunk ───────────
+  const requestKey = `${stageId || ''}:${lessonNum || ''}`;
+  const syncLesson = useMemo(() => {
     if (stageId && lessonNum) {
-      try { return getLesson(stageId, lessonNum); } catch { /* fallback */ }
+      const cached = getLessonCached(stageId, lessonNum);
+      if (cached) return cached;
     }
     if (legacyStage) {
       return {
@@ -584,6 +591,65 @@ export const LessonPlayer = ({
     }
     return null;
   }, [stageId, lessonNum, legacyStage]);
+
+  const [asyncLessonState, setAsyncLessonState] = useState({
+    key: null,
+    lesson: null,
+    error: null,
+  });
+  const [loadRetryNonce, setLoadRetryNonce] = useState(0);
+  const lessonLoadSeqRef = useRef(0);
+
+  const lesson = syncLesson || (asyncLessonState.key === requestKey ? asyncLessonState.lesson : null);
+  const lessonLoadError = !lesson && asyncLessonState.key === requestKey ? asyncLessonState.error : null;
+
+  useEffect(() => {
+    if (syncLesson || !stageId || !lessonNum) return undefined;
+
+    const reqSeq = ++lessonLoadSeqRef.current;
+    let cancelled = false;
+
+    loadStageCurriculum(stageId)
+      .then((stageLessons) => {
+        if (cancelled || reqSeq !== lessonLoadSeqRef.current) return;
+        const idx = (parseInt(lessonNum, 10) || 1) - 1;
+        const resolved = stageLessons[idx] || null;
+        if (!resolved) {
+          setAsyncLessonState({
+            key: requestKey,
+            lesson: null,
+            error: `Lesson S${stageId}-L${String(lessonNum).padStart(3, '0')} could not be found.`,
+          });
+          return;
+        }
+        setAsyncLessonState({
+          key: requestKey,
+          lesson: resolved,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (cancelled || reqSeq !== lessonLoadSeqRef.current) return;
+        setAsyncLessonState({
+          key: requestKey,
+          lesson: null,
+          error: err?.message || `Failed to load Stage ${stageId} curriculum.`,
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [syncLesson, stageId, lessonNum, requestKey, loadRetryNonce]);
+
+  // Conservative boundary prefetch only near the end of a stage
+  useEffect(() => {
+    const sId = parseInt(stageId, 10);
+    const lNum = parseInt(lessonNum, 10);
+    if (sId >= 1 && sId < 10 && lNum >= 690) {
+      prefetchStageCurriculum(sId + 1);
+    }
+  }, [stageId, lessonNum]);
 
   // ── Guide preferences ────────────────────────────────────────────────────
   const [keyboardGuideOn, setKeyboardGuideOn] = useState(() => getGuidePreferences().keyboardGuide);
@@ -758,8 +824,8 @@ export const LessonPlayer = ({
   // Universal Typing Input Focus: immediate typing readiness without requiring a click
   useUniversalTypingFocus({
     inputRef,
-    isActive: !isCompleted && !completedResult,
-    disabled: isCompleted || Boolean(completedResult),
+    isActive: Boolean(lesson) && !isCompleted && !completedResult,
+    disabled: isCompleted || Boolean(completedResult) || !lesson,
     onKeystroke: (k) => {
       if (keyboardGuideOnRef.current || handGuideOnRef.current) {
         guideBridgeRef.current?.sync(targetTextRef.current[typedRef.current.length] ?? null, k);
@@ -1551,9 +1617,33 @@ export const LessonPlayer = ({
 
   if (!lesson) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[400px] gap-4">
-        <p className="text-sm font-mono text-[var(--text-muted)]">{t('common.loading')}</p>
-        {onBack && <Button variant="secondary" onClick={onBack}>{t('lesson.backToAcademy')}</Button>}
+      <div
+        data-testid={lessonLoadError ? 'lesson-load-error' : 'lesson-loading-state'}
+        className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[var(--bg-main,#0b1120)] text-[var(--text-primary)] p-6 gap-5"
+      >
+        {lessonLoadError ? (
+          <div className="flex flex-col items-center gap-4 text-center max-w-md">
+            <p className="text-sm font-mono font-bold text-[var(--text-primary)]">
+              Unable to load Stage {stageId || 1} Lesson {lessonNum}
+            </p>
+            <p className="text-xs font-mono text-[var(--text-muted)]">{lessonLoadError}</p>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <Button variant="primary" onClick={() => setLoadRetryNonce((n) => n + 1)}>
+                Retry
+              </Button>
+              {onBack && <Button variant="secondary" onClick={onBack}>{t('lesson.backToAcademy')}</Button>}
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-4">
+            <StickmanLoader
+              size="md"
+              message={`Loading Stage ${stageId || 1} Lesson ${lessonNum}...`}
+              submessage={t('common.loading')}
+            />
+            {onBack && <Button variant="secondary" onClick={onBack}>{t('lesson.backToAcademy')}</Button>}
+          </div>
+        )}
       </div>
     );
   }

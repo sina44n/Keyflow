@@ -159,8 +159,17 @@ export default defineConfig({
             { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom)/, priority: 30 },
             { name: 'vendor-lucide', test: /[\\/]node_modules[\\/]lucide-react/, priority: 25 },
             { name: 'vendor', test: /[\\/]node_modules[\\/]/, priority: 10 },
-            { name: 'stage-meta', test: /[\\/]src[\\/]data[\\/]stageMeta\.js/, priority: 20 },
-            { name: 'academy-curriculum', test: /curriculum/, priority: 15 },
+            { name: 'stage-meta', test: /[\\/]src[\\/]data[\\/]stageMeta\.js/, priority: 28 },
+            { name: 'stage-units-index', test: /[\\/]src[\\/]data[\\/]stageUnitsIndex\.js/, priority: 21 },
+            ...Array.from({ length: 10 }, (_, idx) => {
+              const stageNum = idx + 1;
+              return {
+                name: `academy-stage-${stageNum}`,
+                test: new RegExp(`[\\\\/]src[\\\\/]data[\\\\/]curriculum[\\\\/]stage${stageNum}Data\\.js`),
+                priority: 22,
+              };
+            }),
+            { name: 'academy-curriculum', test: /[\\/]src[\\/]data[\\/]curriculumEngine\.js/, priority: 15 },
           ],
         },
       },
