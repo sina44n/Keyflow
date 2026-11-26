@@ -549,8 +549,8 @@ export function createHandRigMesh(texture = null) {
   const meshWidth = 750;
   const meshHeight = 364;
 
-  // High-density continuous surface: 80x48 subdivisions for smooth skin curvature and joint deformation
-  const geometry = new THREE.PlaneGeometry(meshWidth, meshHeight, 80, 48);
+  // Balanced anatomical density: 56x34 subdivisions keeps smooth fingertip curvature at ~50% fewer vertices
+  const geometry = new THREE.PlaneGeometry(meshWidth, meshHeight, 56, 34);
   geometry.translate(-11, -103, 0);
 
   // Apply anatomical 3D depth sculpting (volumetric knuckles, curved fingers, fingernails, palm arch)

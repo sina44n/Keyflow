@@ -9,7 +9,7 @@ import React, { useState, useEffect } from 'react';
 import { Activity, Gauge, Cpu, CheckCircle2, AlertCircle } from 'lucide-react';
 import { GlobalGameManager } from '../../../utils/performance/GlobalGameManager';
 
-export const PerformanceTelemetryHUD = ({ isVisible = false, gameId = null }) => {
+const PerformanceTelemetryHUDContent = ({ gameId = null }) => {
   const [metrics, setMetrics] = useState({ fps: 60, averageFps: 60, frameTimeMs: 16.6, slowFrameCount: 0 });
   const [settings, setSettings] = useState(() => GlobalGameManager.getGraphicsConfig());
   const [isMinimized, setIsMinimized] = useState(false);
@@ -35,8 +35,6 @@ export const PerformanceTelemetryHUD = ({ isVisible = false, gameId = null }) =>
       window.removeEventListener('keyflow-graphics-adapted', handleProfileChange);
     };
   }, [gameId]);
-
-  if (!isVisible) return null;
 
   const fpsColor =
     metrics.averageFps >= 50
@@ -109,4 +107,9 @@ export const PerformanceTelemetryHUD = ({ isVisible = false, gameId = null }) =>
       </div>
     </div>
   );
+};
+
+export const PerformanceTelemetryHUD = ({ isVisible = false, gameId = null }) => {
+  if (!isVisible) return null;
+  return <PerformanceTelemetryHUDContent gameId={gameId} />;
 };

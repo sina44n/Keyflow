@@ -12,15 +12,22 @@
  * - Strong Conversion Call to Action
  */
 
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { HeroSection } from '../components/landing/HeroSection';
 import { FeaturesSection } from '../components/landing/FeaturesSection';
 import { HowItWorksSection } from '../components/landing/HowItWorksSection';
-import { ArcadePreview } from '../components/landing/ArcadePreview';
-import { ThemesShowcase } from '../components/landing/ThemesShowcase';
-import { TelemetryPreview } from '../components/landing/TelemetryPreview';
 import { CTASection } from '../components/landing/CTASection';
 import { QuoteCard } from '../components/common/QuoteCard';
+
+const ArcadePreview = lazy(() =>
+  import('../components/landing/ArcadePreview').then((m) => ({ default: m.ArcadePreview }))
+);
+const ThemesShowcase = lazy(() =>
+  import('../components/landing/ThemesShowcase').then((m) => ({ default: m.ThemesShowcase }))
+);
+const TelemetryPreview = lazy(() =>
+  import('../components/landing/TelemetryPreview').then((m) => ({ default: m.TelemetryPreview }))
+);
 
 export const LandingPage = () => {
   return (
@@ -35,10 +42,16 @@ export const LandingPage = () => {
       </section>
 
       <FeaturesSection />
-      <ArcadePreview />
+      <Suspense fallback={null}>
+        <ArcadePreview />
+      </Suspense>
       <HowItWorksSection />
-      <ThemesShowcase />
-      <TelemetryPreview />
+      <Suspense fallback={null}>
+        <ThemesShowcase />
+      </Suspense>
+      <Suspense fallback={null}>
+        <TelemetryPreview />
+      </Suspense>
       <CTASection />
     </main>
   );

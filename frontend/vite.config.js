@@ -72,8 +72,35 @@ const proxyTarget = process.env.VITE_API_URL
   ? process.env.VITE_API_URL.replace(/\/api\/?$/, '')
   : 'http://127.0.0.1:8000';
 
+// Route metadata-only STAGE_META consumers directly to lightweight stageMeta.js in Vite builds
+// so non-Academy routes never preload or parse the 13MB 7,000-lesson curriculum bundle.
+function stageMetaTreeShakePlugin() {
+  const stageMetaPath = path.resolve(__dirname, 'src/data/stageMeta.js').replace(/\\/g, '/')
+  return {
+    name: 'keyflow-stagemeta-treeshake',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!importer || !source.includes('curriculumEngine')) {
+        return null
+      }
+      const normalizedImporter = importer.replace(/\\/g, '/').split('?')[0]
+      if (
+        normalizedImporter.endsWith('/src/components/landing/HeroSection.jsx') ||
+        normalizedImporter.endsWith('/src/components/landing/CTASection.jsx') ||
+        normalizedImporter.endsWith('/src/components/landing/FeaturesSection.jsx') ||
+        normalizedImporter.endsWith('/src/components/common/Footer.jsx') ||
+        normalizedImporter.endsWith('/src/utils/placementEngine.js')
+      ) {
+        return stageMetaPath
+      }
+      return null
+    },
+  }
+}
+
 export default defineConfig({
   plugins: [
+    stageMetaTreeShakePlugin(),
     react(),
     tailwindcss(),
     djangoAutoStartPlugin(),
@@ -124,16 +151,17 @@ export default defineConfig({
     chunkSizeWarningLimit: 15000,
     rollupOptions: {
       output: {
-        manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('@clerk')) return 'vendor-clerk';
-            if (id.includes('react') || id.includes('react-dom') || id.includes('react-router-dom')) return 'vendor-react';
-            if (id.includes('lucide-react')) return 'vendor-lucide';
-            return 'vendor';
-          }
-          if (id.includes('curriculum')) {
-            return 'academy-curriculum';
-          }
+        codeSplitting: {
+          minSize: 0,
+          groups: [
+            { name: 'vendor-clerk', test: /[\\/]node_modules[\\/]@clerk/, priority: 40 },
+            { name: 'vendor-three', test: /[\\/]node_modules[\\/]three[\\/]/, priority: 35 },
+            { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom)/, priority: 30 },
+            { name: 'vendor-lucide', test: /[\\/]node_modules[\\/]lucide-react/, priority: 25 },
+            { name: 'vendor', test: /[\\/]node_modules[\\/]/, priority: 10 },
+            { name: 'stage-meta', test: /[\\/]src[\\/]data[\\/]stageMeta\.js/, priority: 20 },
+            { name: 'academy-curriculum', test: /curriculum/, priority: 15 },
+          ],
         },
       },
     },

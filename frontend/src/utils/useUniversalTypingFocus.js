@@ -15,6 +15,7 @@
  */
 
 import { useEffect, useCallback, useRef } from 'react';
+import { warmAudioEngine } from './keyboardAudio.js';
 
 /**
  * Determines whether a DOM element is an interactive control that should retain focus.
@@ -110,8 +111,8 @@ export function dispatchTypingCharacter(inputEl, key) {
     const EventCtor = typeof InputEvent !== 'undefined'
       ? InputEvent
       : typeof Event !== 'undefined'
-      ? Event
-      : null;
+        ? Event
+        : null;
 
     if (EventCtor) {
       const inputEvent = new EventCtor('input', { bubbles: true, cancelable: false });
@@ -196,7 +197,29 @@ export function useUniversalTypingFocus({
       focusInput();
     }, 40);
 
-    return () => clearTimeout(timer);
+    // Pre-warm keystroke audio synthesizer during idle frame after typing mount
+    // so first keystroke never suffers synchronous AudioContext initialization stalls.
+    let idleId = null;
+    let audioWarmTimer = null;
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      idleId = window.requestIdleCallback(() => {
+        warmAudioEngine();
+      }, { timeout: 220 });
+    } else {
+      audioWarmTimer = setTimeout(() => {
+        warmAudioEngine();
+      }, 120);
+    }
+
+    return () => {
+      clearTimeout(timer);
+      if (idleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+      if (audioWarmTimer !== null) {
+        clearTimeout(audioWarmTimer);
+      }
+    };
   }, [isActive, disabled, focusInput]);
 
   // 2. Restore focus when browser window/tab regains focus
@@ -292,7 +315,7 @@ export function useUniversalTypingFocus({
         if (document.activeElement && document.activeElement !== inputRef.current && typeof document.activeElement.blur === 'function') {
           try {
             document.activeElement.blur();
-          } catch {}
+          } catch { }
         }
 
         // Focus the input immediately
@@ -326,7 +349,7 @@ export function useUniversalTypingFocus({
                 if (typeof inputEl.setSelectionRange === 'function') {
                   inputEl.setSelectionRange(nextVal.length, nextVal.length);
                 }
-              } catch {}
+              } catch { }
             }
             onDirectInputRef.current(nextVal);
             dispatched = true;

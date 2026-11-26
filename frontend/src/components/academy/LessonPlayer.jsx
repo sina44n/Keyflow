@@ -1210,14 +1210,15 @@ export const LessonPlayer = ({
       });
       activeCharSpanRef.current = nextCaretIdx >= 0 ? spanRefs.current[nextCaretIdx] || null : null;
       lessonDomHelpersRef.current.syncActiveWordHighlight(nextVal.length, completedFlag);
+      const reducedMotion = isReducedMotionPreferred();
       positionCaretOverlay(
         caretRef.current,
         caretGeom,
         'bar',
         !completedFlag,
-        !isReducedMotionPreferred()
+        !reducedMotion
       );
-      lessonDomHelpersRef.current.syncLessonScrollForTop(caretGeom ? caretGeom.spanTop : null, nextVal.length, isReducedMotionPreferred());
+      lessonDomHelpersRef.current.syncLessonScrollForTop(caretGeom ? caretGeom.spanTop : null, nextVal.length, reducedMotion);
       lessonDomHelpersRef.current.updateLessonHudDom();
 
       if (guideStroke && (keyboardGuideOnRef.current || handGuideOnRef.current)) {

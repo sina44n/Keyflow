@@ -74,13 +74,34 @@ export function calculateActiveRow(activeCharRect, firstCharRect, lineHeight = 4
   return Math.round(relativeTop / lh);
 }
 
+let cachedReducedMotionMedia = null;
+let cachedReducedMotionQueryMatch = null;
+
+function getSystemReducedMotionMatch() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  if (!cachedReducedMotionMedia) {
+    cachedReducedMotionMedia = window.matchMedia('(prefers-reduced-motion: reduce)');
+    cachedReducedMotionQueryMatch = Boolean(cachedReducedMotionMedia.matches);
+    const onChange = (e) => {
+      cachedReducedMotionQueryMatch = Boolean(e.matches);
+    };
+    if (typeof cachedReducedMotionMedia.addEventListener === 'function') {
+      cachedReducedMotionMedia.addEventListener('change', onChange);
+    } else if (typeof cachedReducedMotionMedia.addListener === 'function') {
+      cachedReducedMotionMedia.addListener(onChange);
+    }
+  }
+  return Boolean(cachedReducedMotionQueryMatch ?? cachedReducedMotionMedia.matches);
+}
+
 /**
  * Checks whether user prefers reduced motion (system preference or localStorage).
- * 
+ * Uses a live-subscribed MediaQueryList cache to avoid repeated media query parsing on keystrokes.
+ *
  * @returns {boolean}
  */
 export function isReducedMotionPreferred() {
-  if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (getSystemReducedMotionMatch()) {
     return true;
   }
   try {

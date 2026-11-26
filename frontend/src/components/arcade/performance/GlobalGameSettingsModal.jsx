@@ -31,30 +31,31 @@ import {
 } from '../../../utils/performance/GlobalGameManager';
 
 export const GlobalGameSettingsModal = ({ isOpen, onClose }) => {
+  if (!isOpen) return null;
+  return <GlobalGameSettingsModalContent onClose={onClose} />;
+};
+
+const GlobalGameSettingsModalContent = ({ onClose }) => {
   const [settings, setSettings] = useState(getStoredGraphicsSettings);
   const [audioSettings, setAudioSettings] = useState(GlobalAudioLifecycleManager.getSettings);
   const [capabilities, setCapabilities] = useState(detectDeviceCapabilities);
 
   useEffect(() => {
-    if (isOpen) {
-      setSettings(getStoredGraphicsSettings());
-      setAudioSettings(GlobalAudioLifecycleManager.getSettings());
-      setCapabilities(detectDeviceCapabilities());
-    }
-  }, [isOpen]);
+    setSettings(getStoredGraphicsSettings());
+    setAudioSettings(GlobalAudioLifecycleManager.getSettings());
+    setCapabilities(detectDeviceCapabilities());
+  }, []);
 
   // Handle escape key
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isOpen) {
+      if (e.key === 'Escape') {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
-
-  if (!isOpen) return null;
+  }, [onClose]);
 
   const handlePresetSelect = (presetKey) => {
     const updated = setUserGraphicsPreset(presetKey);

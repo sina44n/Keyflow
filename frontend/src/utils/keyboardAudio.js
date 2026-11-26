@@ -192,10 +192,55 @@ let audioCtx = null;
 let masterGainNode = null;
 let limiterNode = null;
 let noiseBuffer = null;
+let cachedSettingsRaw = undefined;
+let cachedSettingsObj = null;
 let activeVoiceCount = 0;
 let lastPlaySoundTime = 0;
 const MAX_CONCURRENT_VOICES = 12;
 const MIN_SOUND_INTERVAL_MS = 10; // Rate limits keystroke audio bursts to prevent audio buffer overload
+
+function parseAndCacheSoundSettings(raw) {
+  if (raw === cachedSettingsRaw && cachedSettingsObj) {
+    return cachedSettingsObj;
+  }
+  cachedSettingsRaw = raw;
+  if (!raw) {
+    cachedSettingsObj = { ...DEFAULT_SOUND_SETTINGS };
+    return cachedSettingsObj;
+  }
+  const parsed = JSON.parse(raw);
+
+  // Map legacy profile IDs if present
+  let rawProfile = parsed.profile;
+  if (LEGACY_PROFILE_MAP[rawProfile]) {
+    rawProfile = LEGACY_PROFILE_MAP[rawProfile];
+  }
+
+  const validProfile = SOUND_PROFILES.some((p) => p.id === rawProfile)
+    ? rawProfile
+    : DEFAULT_SOUND_SETTINGS.profile;
+
+  const validVolume = typeof parsed.volume === 'number' && !isNaN(parsed.volume)
+    ? Math.max(0, Math.min(1, parsed.volume))
+    : DEFAULT_SOUND_SETTINGS.volume;
+
+  cachedSettingsObj = {
+    enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_SOUND_SETTINGS.enabled,
+    profile: validProfile,
+    volume: validVolume,
+  };
+  return cachedSettingsObj;
+}
+
+function getSoundSettingsFast() {
+  if (typeof localStorage === 'undefined') return DEFAULT_SOUND_SETTINGS;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return parseAndCacheSoundSettings(raw);
+  } catch {
+    return DEFAULT_SOUND_SETTINGS;
+  }
+}
 
 /**
  * Initializes the studio master processing bus with DynamicsCompressor (Limiter)
@@ -259,28 +304,44 @@ export function getAudioContext() {
   return audioCtx;
 }
 
-// Browser Autoplay Policy Unlock
+/**
+ * Pre-warms WebAudio context, master compressor bus, and compact noise buffer
+ * ahead of first typing keystroke to prevent cold-start input latency spikes.
+ */
+export function warmAudioEngine() {
+  const settings = getSoundSettingsFast();
+  if (!settings.enabled || settings.profile === 'silent-office' || settings.profile === 'silent') {
+    return null;
+  }
+  const ctx = getAudioContext();
+  if (ctx) {
+    getNoiseBuffer(ctx);
+  }
+  return ctx;
+}
+
+// Browser Autoplay Policy Unlock + early audio pre-warm
 if (typeof window !== 'undefined') {
   const unlockAudio = () => {
-    const ctx = getAudioContext();
-    if (ctx && ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
-    }
+    warmAudioEngine();
+    window.removeEventListener('pointerdown', unlockAudio, true);
     window.removeEventListener('click', unlockAudio);
     window.removeEventListener('keydown', unlockAudio);
     window.removeEventListener('touchstart', unlockAudio);
   };
+  window.addEventListener('pointerdown', unlockAudio, { passive: true, once: true, capture: true });
   window.addEventListener('click', unlockAudio, { passive: true, once: true });
   window.addEventListener('keydown', unlockAudio, { passive: true, once: true });
   window.addEventListener('touchstart', unlockAudio, { passive: true, once: true });
 }
 
 /**
- * Pre-computes or returns a 1-second white noise buffer.
+ * Pre-computes or returns a compact 80ms white noise buffer
+ * (all keystroke transients are <= 45ms, avoiding 48,000-sample startup loops).
  */
 function getNoiseBuffer(ctx) {
   if (noiseBuffer && noiseBuffer.sampleRate === ctx.sampleRate) return noiseBuffer;
-  const bufferSize = ctx.sampleRate;
+  const bufferSize = Math.max(1, Math.round(ctx.sampleRate * 0.08));
   noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
   const data = noiseBuffer.getChannelData(0);
   for (let i = 0; i < bufferSize; i++) {
@@ -290,37 +351,11 @@ function getNoiseBuffer(ctx) {
 }
 
 /**
- * Reads persisted keyboard sound settings from localStorage.
+ * Reads persisted keyboard sound settings from localStorage (backed by raw-string cache).
  */
 export function getSoundSettings() {
-  if (typeof localStorage === 'undefined') return DEFAULT_SOUND_SETTINGS;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_SOUND_SETTINGS;
-    const parsed = JSON.parse(raw);
-
-    // Map legacy profile IDs if present
-    let rawProfile = parsed.profile;
-    if (LEGACY_PROFILE_MAP[rawProfile]) {
-      rawProfile = LEGACY_PROFILE_MAP[rawProfile];
-    }
-
-    const validProfile = SOUND_PROFILES.some((p) => p.id === rawProfile)
-      ? rawProfile
-      : DEFAULT_SOUND_SETTINGS.profile;
-
-    const validVolume = typeof parsed.volume === 'number' && !isNaN(parsed.volume)
-      ? Math.max(0, Math.min(1, parsed.volume))
-      : DEFAULT_SOUND_SETTINGS.volume;
-
-    return {
-      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_SOUND_SETTINGS.enabled,
-      profile: validProfile,
-      volume: validVolume,
-    };
-  } catch {
-    return DEFAULT_SOUND_SETTINGS;
-  }
+  const resolved = getSoundSettingsFast();
+  return resolved === DEFAULT_SOUND_SETTINGS ? DEFAULT_SOUND_SETTINGS : { ...resolved };
 }
 
 /**
@@ -362,7 +397,10 @@ export function saveSoundSettings(settings, { broadcast = true, force = false } 
       return;
     }
 
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+    const serialized = JSON.stringify(updated);
+    localStorage.setItem(STORAGE_KEY, serialized);
+    cachedSettingsRaw = serialized;
+    cachedSettingsObj = { ...updated };
 
     if (broadcast && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(
@@ -498,7 +536,7 @@ export function playKeySound(profileId, isError = false, force = false) {
   }
 
   if (!force) {
-    const currentSettings = getSoundSettings();
+    const currentSettings = getSoundSettingsFast();
     if (!currentSettings.enabled) return;
     if (currentSettings.profile === 'silent-office' || currentSettings.profile === 'silent') return;
     profileId = profileId || currentSettings.profile;

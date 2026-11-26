@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { useMemo, useRef, useEffect, useLayoutEffect, useCallback, Suspense, lazy } from 'react';
 import { HandGuide } from './HandGuide';
-import { Hand3DGuide } from './Hand3DGuide';
+
+const Hand3DGuide = lazy(() => import('./Hand3DGuide'));
 
 /**
  * KeyboardGuide — Ultra-Realistic Redragon K617 Fizz 60% Mechanical Keyboard.
@@ -114,6 +115,9 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
   const handGuideBridgeRef = useRef(null);
   const hand3dBridgeRef = useRef(null);
   const lastTargetCharRef = useRef(targetChar);
+  const hasSyncedTargetRef = useRef(false);
+  const lastSyncVisibleRef = useRef(isVisible);
+  const lastStrokeDispatchRef = useRef({ key: null, code: '', time: 0 });
 
   const initialTargetState = useMemo(() => resolveTargetState(targetChar), [targetChar]);
 
@@ -185,7 +189,16 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
   const syncTargetCharVisual = useCallback(
     (nextTargetChar) => {
       const normalized = nextTargetChar ?? null;
+      if (
+        hasSyncedTargetRef.current &&
+        normalized === lastTargetCharRef.current &&
+        lastSyncVisibleRef.current === isVisibleRef.current
+      ) {
+        return;
+      }
+      hasSyncedTargetRef.current = true;
       lastTargetCharRef.current = normalized;
+      lastSyncVisibleRef.current = isVisibleRef.current;
 
       if (rootContainerRef.current) {
         const nextLabel = `Virtual keyboard, target key: ${normalized || 'none'}`;
@@ -244,6 +257,19 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
 
   const syncStrokeImpulse = useCallback(
     (nextStroke) => {
+      if (nextStroke) {
+        const strokeKey = typeof nextStroke === 'string'
+          ? nextStroke.toLowerCase()
+          : String(nextStroke.key || '').toLowerCase();
+        const strokeCode = typeof nextStroke === 'object' ? String(nextStroke.code || '') : '';
+        const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const prev = lastStrokeDispatchRef.current;
+        if (!strokeCode && prev.code && prev.key === strokeKey && nowPerf - prev.time < 2.5) {
+          return;
+        }
+        lastStrokeDispatchRef.current = { key: strokeKey, code: strokeCode, time: nowPerf };
+      }
+
       clearPressTimers();
 
       if (!isVisible) {
@@ -291,6 +317,9 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
 
   const handleHandGuideBridge = useCallback((api) => {
     handGuideBridgeRef.current = api;
+    if (api && hasSyncedTargetRef.current) {
+      api.syncTarget(lastTargetCharRef.current);
+    }
   }, []);
 
   const handleHand3dBridge = useCallback((api) => {
@@ -725,13 +754,15 @@ export const KeyboardGuide = React.memo(function KeyboardGuide({
 
       {/* ── 3D ARTICULATED REALISTIC HUMAN HAND RIG ─────────────────── */}
       {handGuideVisible && (
-        <Hand3DGuide
-          _targetChar={targetChar}
-          lastKeystroke={lastKeystroke}
-          isVisible={handGuideVisible}
-          spaceThumb={spaceThumb}
-          onBridgeReady={handleHand3dBridge}
-        />
+        <Suspense fallback={null}>
+          <Hand3DGuide
+            _targetChar={targetChar}
+            lastKeystroke={lastKeystroke}
+            isVisible={handGuideVisible}
+            spaceThumb={spaceThumb}
+            onBridgeReady={handleHand3dBridge}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -6,6 +6,7 @@ import {
   getSoundSettings,
   saveSoundSettings,
   playKeySound,
+  warmAudioEngine,
 } from '../utils/keyboardAudio';
 
 import { profileAPI } from '../utils/api';
@@ -166,6 +167,18 @@ export const SoundProvider = ({ children }) => {
 
   // Audible only if enabled AND not the Silent Office profile
   const isAudible = settings.enabled && settings.profile !== 'silent-office' && settings.profile !== 'silent';
+
+  // Pre-warm AudioContext + master bus on first pointer interaction when audio is audible
+  useEffect(() => {
+    if (!isAudible || typeof window === 'undefined') return undefined;
+    const prewarm = () => {
+      warmAudioEngine();
+    };
+    window.addEventListener('pointerdown', prewarm, { passive: true, once: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', prewarm, true);
+    };
+  }, [isAudible]);
 
   const playClick = useCallback(
     (isError = false) => {

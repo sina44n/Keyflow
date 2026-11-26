@@ -5,9 +5,27 @@ import {
   createHandAnimationController,
 } from '../../utils/hand3dRig.js';
 
+const HAND_FRAME_INTERVAL_MS = 16.0; // Cap WebGL SkinnedMesh animation renders to ~60Hz max on high-refresh displays
+let cachedHandReducedMotionMedia = null;
+let cachedHandReducedMotionMatch = null;
+
 function isReducedMotionPreferred() {
-  if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    return true;
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    if (!cachedHandReducedMotionMedia) {
+      cachedHandReducedMotionMedia = window.matchMedia('(prefers-reduced-motion: reduce)');
+      cachedHandReducedMotionMatch = Boolean(cachedHandReducedMotionMedia.matches);
+      const handleRmChange = (e) => {
+        cachedHandReducedMotionMatch = Boolean(e.matches);
+      };
+      if (typeof cachedHandReducedMotionMedia.addEventListener === 'function') {
+        cachedHandReducedMotionMedia.addEventListener('change', handleRmChange);
+      } else if (typeof cachedHandReducedMotionMedia.addListener === 'function') {
+        cachedHandReducedMotionMedia.addListener(handleRmChange);
+      }
+    }
+    if (cachedHandReducedMotionMatch) {
+      return true;
+    }
   }
   try {
     return typeof localStorage !== 'undefined' && localStorage.getItem('keyflow_reduced_motion') === 'true';
@@ -47,216 +65,240 @@ export const Hand3DGuide = React.memo(function Hand3DGuide({
   const cameraRef = useRef(null);
   const animFrameRef = useRef(null);
   const isLoopRunningRef = useRef(false);
+  const lastRenderTimeRef = useRef(0);
   const spaceThumbRef = useRef(spaceThumb);
   const lastSizeRef = useRef({ width: 0, height: 0 });
 
-  // Initialize Three.js WebGL Scene
+  // Initialize Three.js WebGL Scene after first UI paint to avoid blocking initial navigation
   useEffect(() => {
     if (!isVisible || webGLFailed) return;
 
     const canvas = canvasRef.current;
     if (!canvas) return;
     let isDisposed = false;
+    let teardownScene = null;
 
-    let renderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        canvas,
-        alpha: true,
-        antialias: true,
-        powerPreference: 'high-performance',
-      });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-      rendererRef.current = renderer;
-    } catch {
-      setWebGLFailed(true);
-      return;
-    }
+    const initRafId = requestAnimationFrame(() => {
+      if (isDisposed) return;
 
-    const handleContextLost = (event) => {
-      event.preventDefault();
-      if (animFrameRef.current) {
-        cancelAnimationFrame(animFrameRef.current);
-        animFrameRef.current = null;
+      let renderer;
+      try {
+        renderer = new THREE.WebGLRenderer({
+          canvas,
+          alpha: true,
+          antialias: true,
+          powerPreference: 'high-performance',
+        });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.debug.checkShaderErrors = !(typeof import.meta !== 'undefined' && import.meta.env?.PROD);
+        rendererRef.current = renderer;
+      } catch {
+        setWebGLFailed(true);
+        return;
       }
-      isLoopRunningRef.current = false;
-    };
-    const handleContextRestored = () => {
-      if (!isDisposed && rendererRef.current && sceneRef.current && cameraRef.current) {
-        rendererRef.current.render(sceneRef.current, cameraRef.current);
-      }
-    };
-    canvas.addEventListener('webglcontextlost', handleContextLost, false);
-    canvas.addEventListener('webglcontextrestored', handleContextRestored, false);
 
-    // Camera matching 900x350 keyboard coordinates
-    const camera = new THREE.OrthographicCamera(-450, 450, 175, -175, 0.1, 2000);
-    camera.position.set(0, 0, 500);
-    camera.lookAt(0, 0, 0);
-    cameraRef.current = camera;
-
-    const scene = new THREE.Scene();
-    sceneRef.current = scene;
-
-    // Clean studio lighting tailored for PBR human skin rendering (strictly NO RGB / NO NEON)
-    const keyLight = new THREE.DirectionalLight(0xFFF6EE, 1.20);
-    keyLight.position.set(70, 160, 320);
-    scene.add(keyLight);
-
-    const fillLight = new THREE.DirectionalLight(0xE2E8F0, 0.65);
-    fillLight.position.set(-130, 80, 220);
-    scene.add(fillLight);
-
-    const rimLight = new THREE.DirectionalLight(0xF8FAFC, 0.35);
-    rimLight.position.set(0, 260, 120);
-    scene.add(rimLight);
-
-    const ambientLight = new THREE.AmbientLight(0xF1F5F9, 0.75);
-    scene.add(ambientLight);
-
-    // Create authentic 3D Volumetric SkinnedMesh with 32-bone skeletal hierarchy
-    const rig = createHandRigMesh();
-    const handMesh = rig.skinnedMesh;
-    const skeleton = rig.skeleton;
-    const animController = createHandAnimationController(rig.boneMap);
-    controllerRef.current = animController;
-    if (typeof window !== 'undefined') {
-      window.__KEYFLOW_HAND_CONTROLLER__ = animController;
-    }
-
-    scene.add(handMesh);
-
-    // Measure size BEFORE initial render so frame 0 renders at exact canvas size
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (rect && rect.width > 0 && rect.height > 0) {
-      lastSizeRef.current = { width: rect.width, height: rect.height };
-      renderer.setSize(rect.width, rect.height, false);
-    }
-
-    // Load high-resolution photorealistic hands texture with accurate color space
-    const textureLoader = new THREE.TextureLoader();
-    textureLoader.load(
-      '/realistic_hands_both.png',
-      (texture) => {
-        if (isDisposed || !handMesh || !handMesh.material) {
-          texture.dispose();
-          return;
+      const handleContextLost = (event) => {
+        event.preventDefault();
+        if (animFrameRef.current) {
+          cancelAnimationFrame(animFrameRef.current);
+          animFrameRef.current = null;
         }
-        texture.colorSpace = THREE.SRGBColorSpace;
-        texture.generateMipmaps = true;
-        texture.minFilter = THREE.LinearMipmapLinearFilter;
-        handMesh.material.map = texture;
-        handMesh.material.opacity = 0.98;
-        handMesh.material.needsUpdate = true;
-        if (rendererRef.current && sceneRef.current && cameraRef.current && !document.hidden) {
+        isLoopRunningRef.current = false;
+      };
+      const handleContextRestored = () => {
+        if (!isDisposed && rendererRef.current && sceneRef.current && cameraRef.current) {
           rendererRef.current.render(sceneRef.current, cameraRef.current);
         }
+      };
+      canvas.addEventListener('webglcontextlost', handleContextLost, false);
+      canvas.addEventListener('webglcontextrestored', handleContextRestored, false);
+
+      // Camera matching 900x350 keyboard coordinates
+      const camera = new THREE.OrthographicCamera(-450, 450, 175, -175, 0.1, 2000);
+      camera.position.set(0, 0, 500);
+      camera.lookAt(0, 0, 0);
+      cameraRef.current = camera;
+
+      const scene = new THREE.Scene();
+      sceneRef.current = scene;
+
+      // Clean studio lighting tailored for PBR human skin rendering (strictly NO RGB / NO NEON)
+      const keyLight = new THREE.DirectionalLight(0xFFF6EE, 1.20);
+      keyLight.position.set(70, 160, 320);
+      scene.add(keyLight);
+
+      const fillLight = new THREE.DirectionalLight(0xE2E8F0, 0.65);
+      fillLight.position.set(-130, 80, 220);
+      scene.add(fillLight);
+
+      const rimLight = new THREE.DirectionalLight(0xF8FAFC, 0.35);
+      rimLight.position.set(0, 260, 120);
+      scene.add(rimLight);
+
+      const ambientLight = new THREE.AmbientLight(0xF1F5F9, 0.75);
+      scene.add(ambientLight);
+
+      // Create authentic 3D Volumetric SkinnedMesh with 32-bone skeletal hierarchy
+      const rig = createHandRigMesh();
+      const handMesh = rig.skinnedMesh;
+      const skeleton = rig.skeleton;
+      const animController = createHandAnimationController(rig.boneMap);
+      controllerRef.current = animController;
+      if (typeof window !== 'undefined') {
+        window.__KEYFLOW_HAND_CONTROLLER__ = animController;
       }
-    );
 
-    // Initial static render at resting posture
-    renderer.render(scene, camera);
+      scene.add(handMesh);
 
-    function stopLoop() {
-      if (animFrameRef.current) {
-        cancelAnimationFrame(animFrameRef.current);
-        animFrameRef.current = null;
-      }
-      isLoopRunningRef.current = false;
-    }
-
-    // Render loop trigger function (event-driven: auto-stops immediately at rest or visibility hidden)
-    function startLoopIfNeeded() {
-      if (isDisposed || isLoopRunningRef.current || document.hidden) return;
-      isLoopRunningRef.current = true;
-
-      function loop() {
-        const ctrl = controllerRef.current;
-        if (isDisposed || document.hidden || !ctrl || !rendererRef.current || !sceneRef.current || !cameraRef.current) {
-          isLoopRunningRef.current = false;
-          animFrameRef.current = null;
-          return;
-        }
-
-        const isStillAnimating = ctrl.update(performance.now());
-        rendererRef.current.render(sceneRef.current, cameraRef.current);
-
-        if (isStillAnimating) {
-          animFrameRef.current = requestAnimationFrame(loop);
-        } else {
-          isLoopRunningRef.current = false;
-          animFrameRef.current = null;
-        }
+      // Measure size BEFORE initial render so frame 0 renders at exact canvas size
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        lastSizeRef.current = { width: rect.width, height: rect.height };
+        renderer.setSize(rect.width, rect.height, false);
       }
 
-      animFrameRef.current = requestAnimationFrame(loop);
-    }
-
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        stopLoop();
-      } else if (controllerRef.current && controllerRef.current.getActiveCount() > 0) {
-        startLoopIfNeeded();
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    // Expose startLoop to outer scope via ref
-    rendererRef.current._startLoop = startLoopIfNeeded;
-
-    // Handle responsive container resizing without redundant re-renders
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (
-          width > 0 &&
-          height > 0 &&
-          rendererRef.current &&
-          (Math.abs(width - lastSizeRef.current.width) >= 0.5 ||
-            Math.abs(height - lastSizeRef.current.height) >= 0.5)
-        ) {
-          lastSizeRef.current = { width, height };
-          rendererRef.current.setSize(width, height, false);
-          if (sceneRef.current && cameraRef.current && !document.hidden) {
+      // Load high-resolution photorealistic hands texture with accurate color space
+      const textureLoader = new THREE.TextureLoader();
+      textureLoader.load(
+        '/realistic_hands_both.png',
+        (texture) => {
+          if (isDisposed || !handMesh || !handMesh.material) {
+            texture.dispose();
+            return;
+          }
+          texture.colorSpace = THREE.SRGBColorSpace;
+          texture.generateMipmaps = false;
+          texture.minFilter = THREE.LinearFilter;
+          handMesh.material.map = texture;
+          handMesh.material.opacity = 0.98;
+          handMesh.material.needsUpdate = true;
+          if (rendererRef.current && sceneRef.current && cameraRef.current && !document.hidden) {
             rendererRef.current.render(sceneRef.current, cameraRef.current);
           }
         }
-      }
-    });
+      );
 
-    if (containerRef.current) {
-      resizeObserver.observe(containerRef.current);
-    }
+      // Initial static render at resting posture
+      renderer.render(scene, camera);
+
+      function stopLoop() {
+        if (animFrameRef.current) {
+          cancelAnimationFrame(animFrameRef.current);
+          animFrameRef.current = null;
+        }
+        isLoopRunningRef.current = false;
+      }
+
+      // Render loop trigger function (event-driven, paced <= 60Hz on high-refresh monitors)
+      function startLoopIfNeeded() {
+        if (isDisposed || isLoopRunningRef.current || document.hidden) return;
+        isLoopRunningRef.current = true;
+        lastRenderTimeRef.current = 0;
+
+        function loop(frameNow = performance.now()) {
+          const ctrl = controllerRef.current;
+          if (isDisposed || document.hidden || !ctrl || !rendererRef.current || !sceneRef.current || !cameraRef.current) {
+            isLoopRunningRef.current = false;
+            animFrameRef.current = null;
+            return;
+          }
+
+          if (
+            lastRenderTimeRef.current > 0 &&
+            frameNow - lastRenderTimeRef.current < HAND_FRAME_INTERVAL_MS
+          ) {
+            animFrameRef.current = requestAnimationFrame(loop);
+            return;
+          }
+          lastRenderTimeRef.current = frameNow;
+
+          const isStillAnimating = ctrl.update(frameNow);
+          rendererRef.current.render(sceneRef.current, cameraRef.current);
+
+          if (isStillAnimating) {
+            animFrameRef.current = requestAnimationFrame(loop);
+          } else {
+            isLoopRunningRef.current = false;
+            animFrameRef.current = null;
+          }
+        }
+
+        animFrameRef.current = requestAnimationFrame(loop);
+      }
+
+      const handleVisibilityChange = () => {
+        if (document.hidden) {
+          stopLoop();
+        } else if (controllerRef.current && controllerRef.current.getActiveCount() > 0) {
+          startLoopIfNeeded();
+        }
+      };
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+
+      // Expose startLoop to outer scope via ref
+      rendererRef.current._startLoop = startLoopIfNeeded;
+
+      // Handle responsive container resizing without redundant re-renders
+      const resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const { width, height } = entry.contentRect;
+          if (
+            width > 0 &&
+            height > 0 &&
+            rendererRef.current &&
+            (Math.abs(width - lastSizeRef.current.width) >= 0.5 ||
+              Math.abs(height - lastSizeRef.current.height) >= 0.5)
+          ) {
+            lastSizeRef.current = { width, height };
+            rendererRef.current.setSize(width, height, false);
+            if (sceneRef.current && cameraRef.current && !document.hidden) {
+              rendererRef.current.render(sceneRef.current, cameraRef.current);
+            }
+          }
+        }
+      });
+
+      if (containerRef.current) {
+        resizeObserver.observe(containerRef.current);
+      }
+
+      teardownScene = () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        canvas.removeEventListener('webglcontextlost', handleContextLost, false);
+        canvas.removeEventListener('webglcontextrestored', handleContextRestored, false);
+        stopLoop();
+        resizeObserver.disconnect();
+
+        if (handMesh) {
+          scene.remove(handMesh);
+          if (handMesh.geometry) handMesh.geometry.dispose();
+          if (handMesh.material) {
+            if (handMesh.material.map) handMesh.material.map.dispose();
+            handMesh.material.dispose();
+          }
+        }
+        if (skeleton) {
+          skeleton.dispose();
+        }
+        renderer.dispose();
+        controllerRef.current = null;
+        if (typeof window !== 'undefined' && window.__KEYFLOW_HAND_CONTROLLER__ === animController) {
+          window.__KEYFLOW_HAND_CONTROLLER__ = null;
+        }
+        rendererRef.current = null;
+        sceneRef.current = null;
+        cameraRef.current = null;
+        lastSizeRef.current = { width: 0, height: 0 };
+      };
+    });
 
     return () => {
       isDisposed = true;
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      canvas.removeEventListener('webglcontextlost', handleContextLost, false);
-      canvas.removeEventListener('webglcontextrestored', handleContextRestored, false);
-      stopLoop();
-      resizeObserver.disconnect();
-
-      if (handMesh) {
-        scene.remove(handMesh);
-        if (handMesh.geometry) handMesh.geometry.dispose();
-        if (handMesh.material) {
-          if (handMesh.material.map) handMesh.material.map.dispose();
-          handMesh.material.dispose();
-        }
+      cancelAnimationFrame(initRafId);
+      if (teardownScene) {
+        teardownScene();
       }
-      if (skeleton) {
-        skeleton.dispose();
-      }
-      renderer.dispose();
-      controllerRef.current = null;
-      if (typeof window !== 'undefined' && window.__KEYFLOW_HAND_CONTROLLER__ === animController) {
-        window.__KEYFLOW_HAND_CONTROLLER__ = null;
-      }
-      rendererRef.current = null;
-      sceneRef.current = null;
-      cameraRef.current = null;
-      lastSizeRef.current = { width: 0, height: 0 };
     };
   }, [isVisible, webGLFailed]);
 

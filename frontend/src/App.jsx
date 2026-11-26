@@ -14,28 +14,27 @@ import { SoundProvider } from './context/SoundContext';
 import { AuthProvider } from './context/AuthContext';
 import { I18nProvider } from './i18n/I18nContext';
 import { Navbar } from './components/common/Navbar';
-import { LandingPage } from './pages/LandingPage';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { PageLoadingFallback } from './components/common/PageLoadingFallback';
-
-// Super Admin Control Center Components
 import { AdminRouteGuard } from './admin/components/AdminRouteGuard';
-import { AdminLayout } from './admin/layout/AdminLayout';
-import { AdminOverviewPage } from './admin/pages/AdminOverviewPage';
-import { AdminUsersPage } from './admin/pages/AdminUsersPage';
-import { AdminUserDetailPage } from './admin/pages/AdminUserDetailPage';
-import { AdminTypingPage } from './admin/pages/AdminTypingPage';
-import { AdminAcademyPage } from './admin/pages/AdminAcademyPage';
-import { AdminArcadePage } from './admin/pages/AdminArcadePage';
-import { AdminLeaderboardPage } from './admin/pages/AdminLeaderboardPage';
-import { AdminAnalyticsPage } from './admin/pages/AdminAnalyticsPage';
-import { AdminAnnouncementsPage } from './admin/pages/AdminAnnouncementsPage';
-import { AdminSettingsPage } from './admin/pages/AdminSettingsPage';
-import { AdminDatabasePage } from './admin/pages/AdminDatabasePage';
-import { AdminHealthPage } from './admin/pages/AdminHealthPage';
-import { AdminAuditLogsPage } from './admin/pages/AdminAuditLogsPage';
 
 // Lazy-loaded routes for performance & split chunks
+const LandingPage = lazy(() => import('./pages/LandingPage').then((m) => ({ default: m.LandingPage })));
+const Footer = lazy(() => import('./components/common/Footer').then((m) => ({ default: m.Footer })));
+const AdminLayout = lazy(() => import('./admin/layout/AdminLayout').then((m) => ({ default: m.AdminLayout })));
+const AdminOverviewPage = lazy(() => import('./admin/pages/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage })));
+const AdminUsersPage = lazy(() => import('./admin/pages/AdminUsersPage').then((m) => ({ default: m.AdminUsersPage })));
+const AdminUserDetailPage = lazy(() => import('./admin/pages/AdminUserDetailPage').then((m) => ({ default: m.AdminUserDetailPage })));
+const AdminTypingPage = lazy(() => import('./admin/pages/AdminTypingPage').then((m) => ({ default: m.AdminTypingPage })));
+const AdminAcademyPage = lazy(() => import('./admin/pages/AdminAcademyPage').then((m) => ({ default: m.AdminAcademyPage })));
+const AdminArcadePage = lazy(() => import('./admin/pages/AdminArcadePage').then((m) => ({ default: m.AdminArcadePage })));
+const AdminLeaderboardPage = lazy(() => import('./admin/pages/AdminLeaderboardPage').then((m) => ({ default: m.AdminLeaderboardPage })));
+const AdminAnalyticsPage = lazy(() => import('./admin/pages/AdminAnalyticsPage').then((m) => ({ default: m.AdminAnalyticsPage })));
+const AdminAnnouncementsPage = lazy(() => import('./admin/pages/AdminAnnouncementsPage').then((m) => ({ default: m.AdminAnnouncementsPage })));
+const AdminSettingsPage = lazy(() => import('./admin/pages/AdminSettingsPage').then((m) => ({ default: m.AdminSettingsPage })));
+const AdminDatabasePage = lazy(() => import('./admin/pages/AdminDatabasePage').then((m) => ({ default: m.AdminDatabasePage })));
+const AdminHealthPage = lazy(() => import('./admin/pages/AdminHealthPage').then((m) => ({ default: m.AdminHealthPage })));
+const AdminAuditLogsPage = lazy(() => import('./admin/pages/AdminAuditLogsPage').then((m) => ({ default: m.AdminAuditLogsPage })));
 const AuthPage = lazy(() => import('./pages/AuthPage').then((m) => ({ default: m.AuthPage })));
 const AcademyPage = lazy(() => import('./pages/AcademyPage').then((m) => ({ default: m.AcademyPage })));
 const WorkstationPage = lazy(() => import('./pages/WorkstationPage').then((m) => ({ default: m.WorkstationPage })));
@@ -47,7 +46,6 @@ const CompetitionResultsPage = lazy(() => import('./pages/CompetitionResultsPage
 
 import { ClerkProvider } from '@clerk/react';
 import { AuthenticateWithRedirectCallback } from '@clerk/react';
-import { Footer } from './components/common/Footer';
 import { ScrollToTop } from './components/common/ScrollToTop';
 import { getClerkPublishableKey, getClerkEnvironmentStatus } from './utils/clerkEnv';
 import { PlatformConfigProvider, usePlatformConfig } from './context/PlatformConfigContext';
@@ -146,7 +144,9 @@ const AppShell = ({ children }) => {
               {children}
             </Suspense>
           </div>
-          {!isNoFooterRoute && !isAuthRoute && <Footer />}
+          <Suspense fallback={null}>
+            {!isNoFooterRoute && !isAuthRoute && <Footer />}
+          </Suspense>
         </div>
       )}
     </>
