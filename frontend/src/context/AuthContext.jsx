@@ -125,15 +125,17 @@ const applyUserSession = async (userData) => {
         new CustomEvent('keyflow-theme-sync', { detail: userData.preferences.theme_preset })
       );
     }
-    if (userData.preferences?.sound_profile && typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('keyflow-sound-sync', {
-          detail: {
-            profile: userData.preferences.sound_profile,
-            enabled: userData.preferences.sound_enabled,
-          },
-        })
-      );
+    const prefs = userData.preferences;
+    const hasSoundProfile = typeof prefs?.sound_profile === 'string' && prefs.sound_profile.trim().length > 0;
+    const hasSoundEnabled = prefs?.sound_enabled !== undefined && prefs?.sound_enabled !== null;
+    const hasSoundVolume = typeof prefs?.sound_volume === 'number' && !Number.isNaN(prefs.sound_volume);
+
+    if ((hasSoundProfile || hasSoundEnabled || hasSoundVolume) && typeof window !== 'undefined') {
+      const detail = {};
+      if (hasSoundProfile) detail.profile = prefs.sound_profile;
+      if (hasSoundEnabled) detail.enabled = prefs.sound_enabled;
+      if (hasSoundVolume) detail.volume = prefs.sound_volume;
+      window.dispatchEvent(new CustomEvent('keyflow-sound-sync', { detail }));
     }
 
     // 6. Synchronize persistent practice targets and calendar week start
