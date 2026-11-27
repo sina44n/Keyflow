@@ -189,10 +189,11 @@ export const SoundProvider = ({ children }) => {
 
   // Audible only if enabled AND not the Silent Office profile
   const isAudible = settings.enabled && settings.profile !== 'silent-office' && settings.profile !== 'silent';
+  const hasAudibleVolume = (settings.volume ?? DEFAULT_SOUND_SETTINGS.volume) > 0;
 
-  // Pre-warm AudioContext + master bus on first pointer interaction when audio is audible
+  // Pre-warm AudioContext + master bus on first pointer interaction when audio is audible and nonzero volume
   useEffect(() => {
-    if (!isAudible || typeof window === 'undefined') return undefined;
+    if (!isAudible || !hasAudibleVolume || typeof window === 'undefined') return undefined;
     const prewarm = () => {
       warmAudioEngine();
     };
@@ -200,20 +201,23 @@ export const SoundProvider = ({ children }) => {
     return () => {
       window.removeEventListener('pointerdown', prewarm, true);
     };
-  }, [isAudible]);
+  }, [isAudible, hasAudibleVolume]);
 
   const playClick = useCallback(
     (isError = false) => {
-      if (!isAudible) return;
+      if (!isAudible || !hasAudibleVolume) return;
       playKeySound(settings.profile, isError);
     },
-    [isAudible, settings.profile]
+    [isAudible, hasAudibleVolume, settings.profile]
   );
 
-  const previewSound = useCallback((profileId) => {
-    if (profileId === 'silent-office' || profileId === 'silent') return;
-    playKeySound(profileId, false, true);
-  }, []);
+  const previewSound = useCallback(
+    (profileId) => {
+      if (profileId === 'silent-office' || profileId === 'silent' || !hasAudibleVolume) return;
+      playKeySound(profileId, false, true);
+    },
+    [hasAudibleVolume]
+  );
 
   const value = useMemo(
     () => ({
@@ -271,12 +275,15 @@ export const useKeyboardSound = () => {
       },
       playClick: (isError = false) => {
         const cur = getSoundSettings();
-        if (cur.enabled && cur.profile !== 'silent-office' && cur.profile !== 'silent') {
+        const curVol = cur.volume ?? DEFAULT_SOUND_SETTINGS.volume;
+        if (cur.enabled && cur.profile !== 'silent-office' && cur.profile !== 'silent' && curVol > 0) {
           playKeySound(cur.profile, isError);
         }
       },
       previewSound: (profileId) => {
         if (profileId === 'silent-office' || profileId === 'silent') return;
+        const cur = getSoundSettings();
+        if ((cur.volume ?? DEFAULT_SOUND_SETTINGS.volume) <= 0) return;
         playKeySound(profileId, false, true);
       },
       profiles: SOUND_PROFILES,

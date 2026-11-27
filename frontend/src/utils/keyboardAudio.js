@@ -311,7 +311,13 @@ export function getAudioContext() {
  */
 export function warmAudioEngine() {
   const settings = getSoundSettingsFast();
-  if (!settings.enabled || settings.profile === 'silent-office' || settings.profile === 'silent') {
+  const effectiveVolume = settings.volume ?? DEFAULT_SOUND_SETTINGS.volume;
+  if (
+    !settings.enabled ||
+    settings.profile === 'silent-office' ||
+    settings.profile === 'silent' ||
+    effectiveVolume <= 0
+  ) {
     return null;
   }
   const ctx = getAudioContext();
@@ -536,8 +542,11 @@ export function playKeySound(profileId, isError = false, force = false) {
     profileId = LEGACY_PROFILE_MAP[profileId];
   }
 
+  const currentSettings = getSoundSettingsFast();
+  const effectiveVolume = currentSettings.volume ?? DEFAULT_SOUND_SETTINGS.volume;
+  if (effectiveVolume <= 0) return;
+
   if (!force) {
-    const currentSettings = getSoundSettingsFast();
     if (!currentSettings.enabled) return;
     if (currentSettings.profile === 'silent-office' || currentSettings.profile === 'silent') return;
     profileId = profileId || currentSettings.profile;
