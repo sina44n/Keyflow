@@ -197,6 +197,14 @@ let cachedSettingsRaw = undefined;
 let cachedSettingsObj = null;
 let activeVoiceCount = 0;
 let lastPlaySoundTime = 0;
+let hasUserGesture = false;
+let unlockListenersArmed = false;
+let suspendedByVisibility = false;
+let lastVisibilityHidden = null;
+let suspendPromise = null;
+let resumePromise = null;
+let resumePromiseHasGesture = false;
+let visibilityEpoch = 0;
 const MAX_CONCURRENT_VOICES = 12;
 const MIN_SOUND_INTERVAL_MS = 10; // Rate limits keystroke audio bursts to prevent audio buffer overload
 
@@ -277,7 +285,7 @@ function initMasterBus(ctx) {
 export function updateMasterVolume(vol) {
   if (typeof vol !== 'number') return;
   const clamped = Math.max(0, Math.min(1, vol));
-  if (audioCtx && masterGainNode) {
+  if (audioCtx && audioCtx.state !== 'closed' && masterGainNode) {
     try {
       masterGainNode.gain.setValueAtTime(clamped, audioCtx.currentTime);
     } catch {
@@ -286,12 +294,133 @@ export function updateMasterVolume(vol) {
   }
 }
 
+function clearAudioReferences() {
+  audioCtx = null;
+  masterGainNode = null;
+  limiterNode = null;
+  noiseBuffer = null;
+  suspendPromise = null;
+  resumePromise = null;
+  resumePromiseHasGesture = false;
+  suspendedByVisibility = false;
+}
+
+function isDocumentHidden() {
+  if (typeof document === 'undefined') return false;
+  return document.visibilityState === 'hidden' || document.hidden === true;
+}
+
+function canResumeSavedAudio() {
+  const settings = getSoundSettingsFast();
+  const effectiveVolume = settings.volume ?? DEFAULT_SOUND_SETTINGS.volume;
+  return Boolean(
+    settings.enabled &&
+    settings.profile !== 'silent-office' &&
+    settings.profile !== 'silent' &&
+    effectiveVolume > 0
+  );
+}
+
+function isResumePermittedByGesture() {
+  if (!hasUserGesture) return false;
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.userActivation &&
+    navigator.userActivation.hasBeenActive === false
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function suspendAudioContext(epoch = visibilityEpoch) {
+  if (!audioCtx) return;
+  if (audioCtx.state === 'closed') {
+    clearAudioReferences();
+    return;
+  }
+  if (audioCtx.state !== 'running' || suspendPromise) return;
+  if (typeof audioCtx.suspend !== 'function') return;
+
+  suspendedByVisibility = true;
+  try {
+    const pendingSuspend = Promise.resolve(audioCtx.suspend())
+      .catch(() => {
+        if (suspendPromise === pendingSuspend) {
+          suspendedByVisibility = false;
+        }
+      })
+      .finally(() => {
+        if (suspendPromise === pendingSuspend) {
+          suspendPromise = null;
+        }
+        if (
+          epoch !== visibilityEpoch &&
+          !isDocumentHidden() &&
+          audioCtx &&
+          audioCtx.state === 'suspended'
+        ) {
+          armUnlockListeners();
+          if (suspendedByVisibility && isResumePermittedByGesture() && canResumeSavedAudio()) {
+            resumeAudioContext(visibilityEpoch);
+          }
+        }
+      });
+    suspendPromise = pendingSuspend;
+  } catch {
+    suspendedByVisibility = false;
+    suspendPromise = null;
+  }
+}
+
+function resumeAudioContext(epoch = visibilityEpoch, { fromGesture = false } = {}) {
+  if (!audioCtx) return;
+  if (audioCtx.state === 'closed') {
+    clearAudioReferences();
+    return;
+  }
+  if (isDocumentHidden()) return;
+  if (audioCtx.state !== 'suspended') return;
+  if (typeof audioCtx.resume !== 'function') return;
+
+  const gesturePermitted = fromGesture || isResumePermittedByGesture();
+  // Deduplicate concurrent resumes while allowing a real user gesture to supersede
+  // a pre-gesture resume promise kept pending by browser autoplay restrictions.
+  if (resumePromise && (!gesturePermitted || resumePromiseHasGesture)) return;
+
+  resumePromiseHasGesture = gesturePermitted;
+  try {
+    const pendingResume = Promise.resolve(audioCtx.resume())
+      .then(() => {
+        if (epoch !== visibilityEpoch && isDocumentHidden()) {
+          suspendAudioContext(visibilityEpoch);
+        } else if (audioCtx && audioCtx.state === 'running') {
+          suspendedByVisibility = false;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (resumePromise === pendingResume) {
+          resumePromise = null;
+          resumePromiseHasGesture = false;
+        }
+      });
+    resumePromise = pendingResume;
+  } catch {
+    resumePromise = null;
+    resumePromiseHasGesture = false;
+  }
+}
+
 /**
  * Lazily obtains or creates the Web Audio context.
- * Automatically handles browser suspended state.
+ * Automatically handles browser suspended and closed states cleanly.
  */
-export function getAudioContext() {
+export function getAudioContext({ allowResume = true } = {}) {
   if (typeof window === 'undefined') return null;
+  if (audioCtx && audioCtx.state === 'closed') {
+    clearAudioReferences();
+  }
   if (!audioCtx) {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (AudioContextClass) {
@@ -299,8 +428,8 @@ export function getAudioContext() {
       initMasterBus(audioCtx);
     }
   }
-  if (audioCtx && audioCtx.state === 'suspended') {
-    audioCtx.resume().catch(() => {});
+  if (allowResume && audioCtx && audioCtx.state === 'suspended' && !isDocumentHidden()) {
+    resumeAudioContext(visibilityEpoch, { fromGesture: isResumePermittedByGesture() });
   }
   return audioCtx;
 }
@@ -310,6 +439,9 @@ export function getAudioContext() {
  * ahead of first typing keystroke to prevent cold-start input latency spikes.
  */
 export function warmAudioEngine() {
+  if (isDocumentHidden()) {
+    return null;
+  }
   const settings = getSoundSettingsFast();
   const effectiveVolume = settings.volume ?? DEFAULT_SOUND_SETTINGS.volume;
   if (
@@ -320,26 +452,85 @@ export function warmAudioEngine() {
   ) {
     return null;
   }
-  const ctx = getAudioContext();
+  const ctx = getAudioContext({ allowResume: isResumePermittedByGesture() });
   if (ctx) {
     getNoiseBuffer(ctx);
   }
   return ctx;
 }
 
-// Browser Autoplay Policy Unlock + early audio pre-warm
-if (typeof window !== 'undefined') {
-  const unlockAudio = () => {
+function handleUserUnlock() {
+  hasUserGesture = true;
+  disarmUnlockListeners();
+  if (!isDocumentHidden()) {
     warmAudioEngine();
-    window.removeEventListener('pointerdown', unlockAudio, true);
-    window.removeEventListener('click', unlockAudio);
-    window.removeEventListener('keydown', unlockAudio);
-    window.removeEventListener('touchstart', unlockAudio);
-  };
-  window.addEventListener('pointerdown', unlockAudio, { passive: true, once: true, capture: true });
-  window.addEventListener('click', unlockAudio, { passive: true, once: true });
-  window.addEventListener('keydown', unlockAudio, { passive: true, once: true });
-  window.addEventListener('touchstart', unlockAudio, { passive: true, once: true });
+  }
+}
+
+function armUnlockListeners() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  if (unlockListenersArmed) return;
+  unlockListenersArmed = true;
+  window.addEventListener('pointerdown', handleUserUnlock, { passive: true, capture: true });
+  window.addEventListener('click', handleUserUnlock, { passive: true });
+  window.addEventListener('keydown', handleUserUnlock, { passive: true, capture: true });
+  window.addEventListener('touchstart', handleUserUnlock, { passive: true });
+}
+
+function disarmUnlockListeners() {
+  if (typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return;
+  if (!unlockListenersArmed) return;
+  unlockListenersArmed = false;
+  window.removeEventListener('pointerdown', handleUserUnlock, true);
+  window.removeEventListener('click', handleUserUnlock);
+  window.removeEventListener('keydown', handleUserUnlock, true);
+  window.removeEventListener('touchstart', handleUserUnlock);
+}
+
+function handleVisibilityChange() {
+  const hiddenNow = isDocumentHidden();
+  if (hiddenNow === lastVisibilityHidden) {
+    return;
+  }
+
+  lastVisibilityHidden = hiddenNow;
+  visibilityEpoch += 1;
+  const epoch = visibilityEpoch;
+
+  if (hiddenNow) {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'closed') {
+      clearAudioReferences();
+      return;
+    }
+    if (audioCtx.state === 'running' || audioCtx.state === 'suspended') {
+      armUnlockListeners();
+    }
+    if (audioCtx.state === 'running') {
+      suspendAudioContext(epoch);
+    }
+    return;
+  }
+
+  if (!audioCtx) return;
+  if (audioCtx.state === 'closed') {
+    clearAudioReferences();
+    return;
+  }
+  if (audioCtx.state === 'suspended') {
+    armUnlockListeners();
+    if (suspendedByVisibility && isResumePermittedByGesture() && canResumeSavedAudio()) {
+      resumeAudioContext(epoch);
+    }
+  }
+}
+
+// Browser Autoplay Policy Unlock, early audio pre-warm, and visibility lifecycle management
+if (typeof window !== 'undefined') {
+  armUnlockListeners();
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 }
 
 /**
