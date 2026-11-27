@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Volume2, VolumeX, Play, ChevronDown, Check, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { Volume2, Volume1, VolumeX, Play, ChevronDown, Check, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { useKeyboardSound } from '../../context/SoundContext';
 import { useI18n } from '../../i18n/I18nContext';
 
