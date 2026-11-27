@@ -3,6 +3,7 @@ import {
   SOUND_PROFILES,
   SOUND_CATEGORIES,
   DEFAULT_SOUND_SETTINGS,
+  SOUND_STORAGE_KEY,
   getSoundSettings,
   saveSoundSettings,
   playKeySound,
@@ -62,9 +63,30 @@ export const SoundProvider = ({ children }) => {
     };
 
     const handleStorageChange = (e) => {
-      if (e.key === 'keyflow_keyboard_sound_settings' && e.newValue) {
+      if (e.key === SOUND_STORAGE_KEY && e.newValue) {
         try {
-          const fresh = getSoundSettings();
+          const fallback = getSoundSettings();
+          const currentRaw =
+            typeof localStorage !== 'undefined' ? localStorage.getItem(SOUND_STORAGE_KEY) : null;
+          let fresh = fallback;
+          if (currentRaw !== e.newValue) {
+            const parsed = JSON.parse(e.newValue);
+            const rawProfile =
+              parsed?.profile === 'classic'
+                ? 'classic-keyboard'
+                : parsed?.profile === 'silent'
+                  ? 'silent-office'
+                  : parsed?.profile;
+            fresh = {
+              enabled: typeof parsed?.enabled === 'boolean' ? parsed.enabled : fallback.enabled,
+              profile: rawProfile && SOUND_PROFILES.some((p) => p.id === rawProfile)
+                ? rawProfile
+                : fallback.profile,
+              volume: typeof parsed?.volume === 'number' && !isNaN(parsed.volume)
+                ? Math.max(0, Math.min(1, parsed.volume))
+                : fallback.volume,
+            };
+          }
           setSettings((prev) => {
             if (
               prev.profile === fresh.profile &&

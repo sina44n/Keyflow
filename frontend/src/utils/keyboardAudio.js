@@ -179,7 +179,8 @@ export const DEFAULT_SOUND_SETTINGS = {
   volume: 0.75, // range: 0.0 to 1.0 (75%)
 };
 
-const STORAGE_KEY = 'keyflow_keyboard_sound_settings_v1';
+export const SOUND_STORAGE_KEY = 'keyflow_keyboard_sound_settings_v1';
+const STORAGE_KEY = SOUND_STORAGE_KEY;
 
 // Legacy ID migration map
 const LEGACY_PROFILE_MAP = {
