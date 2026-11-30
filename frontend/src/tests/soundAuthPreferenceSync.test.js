@@ -17,6 +17,88 @@ function createDomEnvironment() {
   const winListeners = new Map();
   const docListeners = new Map();
   const dispatchedSoundEvents = [];
+  const dispatchedSettingsUpdatedEvents = [];
+  const audioTracker = {
+    contextsCreated: 0,
+    contexts: [],
+    masterGainValues: [],
+    totalSynthesisNodes: 0,
+    oscNodes: 0,
+    bufferSourceNodes: 0,
+    resetCounters() {
+      this.totalSynthesisNodes = 0;
+      this.oscNodes = 0;
+      this.bufferSourceNodes = 0;
+      this.masterGainValues = [];
+    },
+  };
+
+  class MockAudioParam {
+    constructor(initial = 0, isMaster = false) {
+      this.value = initial;
+      this.isMaster = isMaster;
+    }
+    setValueAtTime(v) {
+      this.value = v;
+      if (this.isMaster) audioTracker.masterGainValues.push(v);
+    }
+    linearRampToValueAtTime(v) { this.value = v; }
+    exponentialRampToValueAtTime(v) { this.value = v; }
+  }
+
+  class MockAudioContext {
+    constructor() {
+      audioTracker.contextsCreated += 1;
+      audioTracker.contexts.push(this);
+      this.state = 'running';
+      this.currentTime = 0.05;
+      this.sampleRate = 44100;
+      this.destination = { kind: 'destination' };
+      this._gainCount = 0;
+    }
+    resume() {
+      if (this.state !== 'closed') this.state = 'running';
+      return Promise.resolve();
+    }
+    suspend() {
+      if (this.state !== 'closed') this.state = 'suspended';
+      return Promise.resolve();
+    }
+    createGain() {
+      this._gainCount += 1;
+      const isMaster = this._gainCount === 1;
+      audioTracker.totalSynthesisNodes += isMaster ? 0 : 1;
+      return { gain: new MockAudioParam(0.75, isMaster), connect() {}, disconnect() {} };
+    }
+    createDynamicsCompressor() {
+      return {
+        threshold: new MockAudioParam(),
+        knee: new MockAudioParam(),
+        ratio: new MockAudioParam(),
+        attack: new MockAudioParam(),
+        release: new MockAudioParam(),
+        connect() {},
+      };
+    }
+    createOscillator() {
+      audioTracker.totalSynthesisNodes += 1;
+      audioTracker.oscNodes += 1;
+      return { type: 'sine', frequency: new MockAudioParam(), connect() {}, start() {}, stop() {} };
+    }
+    createBiquadFilter() {
+      audioTracker.totalSynthesisNodes += 1;
+      return { type: 'lowpass', frequency: new MockAudioParam(), Q: new MockAudioParam(), connect() {} };
+    }
+    createBuffer(c, len, sr) {
+      const ch = new Float32Array(len);
+      return { numberOfChannels: c, length: len, sampleRate: sr, getChannelData: () => ch };
+    }
+    createBufferSource() {
+      audioTracker.totalSynthesisNodes += 1;
+      audioTracker.bufferSourceNodes += 1;
+      return { buffer: null, connect() {}, start() {}, stop() {} };
+    }
+  }
 
   class DomNode {
     constructor(nodeType, nodeName) {
@@ -205,6 +287,7 @@ function createDomEnvironment() {
       clearTimeout(id);
     },
     MessageChannel: TrackedMessageChannel,
+    AudioContext: MockAudioContext,
     addEventListener: (t, fn) => {
       if (!winListeners.has(t)) winListeners.set(t, new Set());
       winListeners.get(t).add(fn);
@@ -213,6 +296,9 @@ function createDomEnvironment() {
     dispatchEvent: (e) => {
       if (e?.type === 'keyflow-sound-sync') {
         dispatchedSoundEvents.push({ ...e.detail });
+      }
+      if (e?.type === 'keyflow-sound-settings-updated') {
+        dispatchedSettingsUpdatedEvents.push({ ...e.detail });
       }
       const set = winListeners.get(e?.type);
       if (set) for (const fn of [...set]) fn(e);
@@ -231,7 +317,7 @@ function createDomEnvironment() {
     activeChannels.length = 0;
   };
 
-  return { windowObj, localStorage, dispatchedSoundEvents, cleanup };
+  return { windowObj, localStorage, dispatchedSoundEvents, dispatchedSettingsUpdatedEvents, audioTracker, cleanup };
 }
 
 const CLERK_MOCK_SOURCE = `
@@ -339,6 +425,9 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { AuthProvider, useAuth } from '${path.join(srcRoot, 'context/AuthContext.jsx').replace(/\\/g, '/')}';
 import { SoundProvider, useKeyboardSound } from '${path.join(srcRoot, 'context/SoundContext.jsx').replace(/\\/g, '/')}';
+import * as keyboardAudio from '${path.join(srcRoot, 'utils/keyboardAudio.js').replace(/\\/g, '/')}';
+
+globalThis.__AUDIO_API__ = keyboardAudio;
 
 const obs = globalThis.__OBS__ = {
   auth: null,
@@ -361,6 +450,10 @@ function Probe() {
     soundProfile: sound.soundProfile,
     volume: sound.volume,
     isAudible: sound.isAudible,
+    playClick: sound.playClick,
+    toggleSound: sound.toggleSound,
+    setSoundEnabled: sound.setSoundEnabled,
+    setVolume: sound.setVolume,
   };
   return React.createElement('div', { 'data-uid': String(auth.user?.id ?? 'guest') });
 }
@@ -649,6 +742,116 @@ describe('Phase 5.4.2: AuthContext Sound Preference Synchronization', () => {
       await h.settle(25);
       assert.equal(h.sandbox.__OBS__.auth.isAuthenticated, false);
       assert.equal(h.sandbox.__OBS__.auth.userId, null);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('Case H: persists Account B sound_enabled: true & sound_volume: 0.85 into localStorage/keyboardAudio after Account A muted session without extra broadcasts', async () => {
+    const h = await createAuthSoundHarness();
+    try {
+      // Prior Account A persisted muted & volume 0 in localStorage
+      h.dom.localStorage.setItem(
+        'keyflow_keyboard_sound_settings_v1',
+        JSON.stringify({ enabled: false, profile: 'mechanical-blue', volume: 0 })
+      );
+      h.sandbox.__API_MOCK__.users.acct_b_enabled = {
+        id: 210,
+        clerk_id: 'acct_b_enabled',
+        username: 'acctB',
+        preferences: { sound_enabled: true, sound_profile: 'topre-electro', sound_volume: 0.85 },
+      };
+
+      h.sandbox.__MOUNT__({ isClerkConfigured: true });
+      await h.settle();
+
+      assert.equal(h.sandbox.__OBS__.sound.soundEnabled, false);
+      assert.equal(h.sandbox.__OBS__.sound.volume, 0);
+
+      h.sandbox.__MOCK_CLERK__.emit({ isSignedIn: true, user: { id: 'acct_b_enabled' } });
+      await h.settle(40);
+
+      // 1-3: React state, localStorage, and keyboardAudio cache all synchronize to Account B
+      assert.equal(h.sandbox.__OBS__.sound.soundEnabled, true);
+      assert.equal(h.sandbox.__OBS__.sound.soundProfile, 'topre-electro');
+      assert.equal(h.sandbox.__OBS__.sound.volume, 0.85);
+      assert.equal(h.sandbox.__OBS__.sound.isAudible, true);
+      assert.deepEqual(
+        { ...JSON.parse(h.dom.localStorage.getItem('keyflow_keyboard_sound_settings_v1')) },
+        { enabled: true, profile: 'topre-electro', volume: 0.85 }
+      );
+      assert.deepEqual({ ...h.sandbox.__AUDIO_API__.getSoundSettings() }, {
+        enabled: true,
+        profile: 'topre-electro',
+        volume: 0.85,
+      });
+
+      // 4: Zero extra keyflow-sound-settings-updated broadcasts emitted during auth sync
+      assert.equal(h.dom.dispatchedSettingsUpdatedEvents.length, 0);
+
+      // 5-6: Typing allocates AudioContext & synthesis nodes normally at volume 0.85
+      h.sandbox.__OBS__.sound.playClick(false);
+      assert.equal(h.dom.audioTracker.contextsCreated, 1);
+      assert.ok(h.dom.audioTracker.totalSynthesisNodes > 0, 'Typing after auth sync must synthesize audio nodes');
+      assert.ok(h.dom.audioTracker.masterGainValues.includes(0.85), 'Master gain must reflect synced volume 0.85');
+
+      // 7: toggleSound reads up-to-date Account B state (toggles true -> false cleanly)
+      h.sandbox.__OBS__.sound.toggleSound();
+      await h.settle();
+      assert.equal(h.sandbox.__OBS__.sound.soundEnabled, false);
+      assert.equal(h.sandbox.__AUDIO_API__.getSoundSettings().enabled, false);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('Case I: preserves omitted preference fields during partial sync and resets cleanly across Account A -> logout -> Account B', async () => {
+    const h = await createAuthSoundHarness();
+    try {
+      h.dom.localStorage.setItem(
+        'keyflow_keyboard_sound_settings_v1',
+        JSON.stringify({ enabled: true, profile: 'holy-panda', volume: 0.55 })
+      );
+      h.sandbox.__API_MOCK__.users.partial_disabled = {
+        id: 211,
+        clerk_id: 'partial_disabled',
+        username: 'partialA',
+        preferences: { sound_enabled: false },
+      };
+      h.sandbox.__API_MOCK__.users.partial_enabled = {
+        id: 212,
+        clerk_id: 'partial_enabled',
+        username: 'partialB',
+        preferences: { sound_enabled: true },
+      };
+
+      h.sandbox.__MOUNT__({ isClerkConfigured: true });
+      await h.settle();
+
+      // Account A only overrides sound_enabled: false -> profile & volume preserved cleanly
+      h.sandbox.__MOCK_CLERK__.emit({ isSignedIn: true, user: { id: 'partial_disabled' } });
+      await h.settle(40);
+      assert.deepEqual({ ...h.sandbox.__AUDIO_API__.getSoundSettings() }, {
+        enabled: false,
+        profile: 'holy-panda',
+        volume: 0.55,
+      });
+      assert.equal(h.sandbox.__AUDIO_API__.warmAudioEngine(), null, 'warmAudioEngine must respect synced disabled state');
+      assert.equal(h.dom.audioTracker.contextsCreated, 0);
+
+      // Logout and sign in Account B with partial sound_enabled: true
+      await h.sandbox.__OBS__.auth.logout();
+      await h.settle(25);
+      h.sandbox.__MOCK_CLERK__.emit({ isSignedIn: true, user: { id: 'partial_enabled' } });
+      await h.settle(40);
+      assert.deepEqual({ ...h.sandbox.__AUDIO_API__.getSoundSettings() }, {
+        enabled: true,
+        profile: 'holy-panda',
+        volume: 0.55,
+      });
+      h.sandbox.__OBS__.sound.playClick(false);
+      assert.equal(h.dom.audioTracker.contextsCreated, 1);
+      assert.ok(h.dom.audioTracker.totalSynthesisNodes > 0);
     } finally {
       await h.dispose();
     }

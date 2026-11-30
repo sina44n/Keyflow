@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   SOUND_PROFILES,
   SOUND_CATEGORIES,
@@ -8,6 +8,7 @@ import {
   saveSoundSettings,
   playKeySound,
   warmAudioEngine,
+  updateMasterVolume,
 } from '../utils/keyboardAudio';
 
 import { profileAPI } from '../utils/api';
@@ -32,17 +33,37 @@ const SoundContext = createContext({
 
 export const SoundProvider = ({ children }) => {
   const [settings, setSettings] = useState(() => getSoundSettings());
+  const lastMasterVolumeRef = useRef(settings.volume ?? DEFAULT_SOUND_SETTINGS.volume);
 
-  // Listen for account preferences restore and external sound updates
+  useEffect(() => {
+    lastMasterVolumeRef.current = settings.volume ?? DEFAULT_SOUND_SETTINGS.volume;
+  }, [settings.volume]);
+
+  // Listen for account preferences restore, local updates, and cross-tab storage changes
   useEffect(() => {
     const handleSync = (e) => {
       const { profile, enabled, volume } = e.detail || {};
-      setSettings((prev) => {
-        const nextProfile = profile && SOUND_PROFILES.some((p) => p.id === profile) ? profile : prev.profile;
-        const nextEnabled = enabled !== undefined ? Boolean(enabled) : prev.enabled;
-        const nextVolume = typeof volume === 'number' && !isNaN(volume)
+      const rawProfile =
+        profile === 'classic'
+          ? 'classic-keyboard'
+          : profile === 'silent'
+            ? 'silent-office'
+            : profile;
+      const validProfile =
+        typeof rawProfile === 'string' && SOUND_PROFILES.some((p) => p.id === rawProfile)
+          ? rawProfile
+          : undefined;
+      const validEnabled =
+        enabled !== undefined && enabled !== null ? Boolean(enabled) : undefined;
+      const validVolume =
+        typeof volume === 'number' && !isNaN(volume)
           ? Math.max(0, Math.min(1, volume))
-          : prev.volume;
+          : undefined;
+
+      setSettings((prev) => {
+        const nextProfile = validProfile ?? prev.profile;
+        const nextEnabled = validEnabled !== undefined ? validEnabled : prev.enabled;
+        const nextVolume = validVolume !== undefined ? validVolume : prev.volume;
 
         if (
           prev.profile === nextProfile &&
@@ -58,8 +79,24 @@ export const SoundProvider = ({ children }) => {
           volume: nextVolume,
         };
       });
-      // CRITICAL: NEVER call saveSoundSettings here! handleSync reacts to an event
-      // that was already persisted by saveSoundSettings or remote preference sync.
+
+      if (e.type === 'keyflow-sound-sync') {
+        const patch = {};
+        if (validProfile !== undefined) patch.profile = validProfile;
+        if (validEnabled !== undefined) patch.enabled = validEnabled;
+        if (validVolume !== undefined) patch.volume = validVolume;
+
+        if (Object.keys(patch).length > 0) {
+          saveSoundSettings(patch, { broadcast: false });
+          if (validVolume !== undefined) {
+            lastMasterVolumeRef.current = validVolume;
+          }
+        }
+      } else if (validVolume !== undefined) {
+        // keyflow-sound-settings-updated is dispatched by saveSoundSettings itself;
+        // do not re-call saveSoundSettings here to avoid redundant persistence/broadcasts.
+        lastMasterVolumeRef.current = validVolume;
+      }
     };
 
     const handleStorageChange = (e) => {
@@ -86,6 +123,11 @@ export const SoundProvider = ({ children }) => {
                 ? Math.max(0, Math.min(1, parsed.volume))
                 : fallback.volume,
             };
+          }
+          const normalizedVolume = fresh.volume ?? DEFAULT_SOUND_SETTINGS.volume;
+          if (Math.abs(lastMasterVolumeRef.current - normalizedVolume) >= 0.001) {
+            lastMasterVolumeRef.current = normalizedVolume;
+            updateMasterVolume(normalizedVolume);
           }
           setSettings((prev) => {
             if (
@@ -128,6 +170,7 @@ export const SoundProvider = ({ children }) => {
 
   const setVolume = useCallback((vol) => {
     const clamped = typeof vol === 'number' && !isNaN(vol) ? Math.max(0, Math.min(1, vol)) : 0.75;
+    lastMasterVolumeRef.current = clamped;
     setSettings((prev) => {
       if (Math.abs(prev.volume - clamped) < 0.001) return prev;
       return { ...prev, volume: clamped };

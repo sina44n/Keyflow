@@ -17,6 +17,89 @@ function createDomEnvironment() {
   const storage = new Map();
   const winListeners = new Map();
   const docListeners = new Map();
+  const audioTracker = {
+    contextsCreated: 0,
+    contexts: [],
+    masterGainValues: [],
+    gainSetCalls: 0,
+    totalSynthesisNodes: 0,
+    oscNodes: 0,
+    resetCounters() {
+      this.gainSetCalls = 0;
+      this.masterGainValues = [];
+      this.totalSynthesisNodes = 0;
+      this.oscNodes = 0;
+    },
+  };
+
+  class MockAudioParam {
+    constructor(initial = 0, isMaster = false) {
+      this.value = initial;
+      this.isMaster = isMaster;
+    }
+    setValueAtTime(v) {
+      this.value = v;
+      if (this.isMaster) {
+        audioTracker.gainSetCalls += 1;
+        audioTracker.masterGainValues.push(v);
+      }
+    }
+    linearRampToValueAtTime(v) { this.value = v; }
+    exponentialRampToValueAtTime(v) { this.value = v; }
+  }
+
+  class MockAudioContext {
+    constructor() {
+      audioTracker.contextsCreated += 1;
+      audioTracker.contexts.push(this);
+      this.state = 'running';
+      this.currentTime = 0.05;
+      this.sampleRate = 44100;
+      this.destination = { kind: 'destination' };
+      this._gainCount = 0;
+    }
+    resume() {
+      if (this.state !== 'closed') this.state = 'running';
+      return Promise.resolve();
+    }
+    suspend() {
+      if (this.state !== 'closed') this.state = 'suspended';
+      return Promise.resolve();
+    }
+    createGain() {
+      this._gainCount += 1;
+      const isMaster = this._gainCount === 1;
+      audioTracker.totalSynthesisNodes += isMaster ? 0 : 1;
+      return { gain: new MockAudioParam(0.75, isMaster), connect() {}, disconnect() {} };
+    }
+    createDynamicsCompressor() {
+      return {
+        threshold: new MockAudioParam(),
+        knee: new MockAudioParam(),
+        ratio: new MockAudioParam(),
+        attack: new MockAudioParam(),
+        release: new MockAudioParam(),
+        connect() {},
+      };
+    }
+    createOscillator() {
+      audioTracker.totalSynthesisNodes += 1;
+      audioTracker.oscNodes += 1;
+      return { type: 'sine', frequency: new MockAudioParam(), connect() {}, start() {}, stop() {} };
+    }
+    createBiquadFilter() {
+      audioTracker.totalSynthesisNodes += 1;
+      return { type: 'lowpass', frequency: new MockAudioParam(), Q: new MockAudioParam(), connect() {} };
+    }
+    createBuffer(c, len, sr) {
+      const ch = new Float32Array(len);
+      return { numberOfChannels: c, length: len, sampleRate: sr, getChannelData: () => ch };
+    }
+    createBufferSource() {
+      audioTracker.totalSynthesisNodes += 1;
+      return { buffer: null, connect() {}, start() {}, stop() {} };
+    }
+  }
 
   class DomNode {
     constructor(nodeType, nodeName) {
@@ -172,6 +255,7 @@ function createDomEnvironment() {
     }
   }
 
+  const activeTimeouts = new Set();
   const activeChannels = [];
   class TrackedMessageChannel extends MessageChannel {
     constructor() {
@@ -196,9 +280,17 @@ function createDomEnvironment() {
     HTMLIFrameElement: class HTMLIFrameElement extends DomElement {},
     Document: Object,
     queueMicrotask,
-    setTimeout,
-    clearTimeout,
+    setTimeout: (...args) => {
+      const id = setTimeout(...args);
+      activeTimeouts.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      activeTimeouts.delete(id);
+      clearTimeout(id);
+    },
     MessageChannel: TrackedMessageChannel,
+    AudioContext: MockAudioContext,
     addEventListener: (t, fn) => {
       if (!winListeners.has(t)) winListeners.set(t, new Set());
       winListeners.get(t).add(fn);
@@ -212,6 +304,8 @@ function createDomEnvironment() {
   };
 
   const cleanup = () => {
+    for (const id of activeTimeouts) clearTimeout(id);
+    activeTimeouts.clear();
     for (const ch of activeChannels) {
       try { ch.port1.close(); } catch {}
       try { ch.port2.close(); } catch {}
@@ -219,7 +313,7 @@ function createDomEnvironment() {
     activeChannels.length = 0;
   };
 
-  return { windowObj, document, localStorage, rootEl, cleanup };
+  return { windowObj, document, localStorage, rootEl, audioTracker, cleanup };
 }
 
 const API_MOCK_SOURCE = `
@@ -233,6 +327,9 @@ const ENTRY_SOURCE = `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { SoundProvider, useKeyboardSound } from '${path.join(srcRoot, 'context/SoundContext.jsx').replace(/\\/g, '/')}';
+import * as keyboardAudio from '${path.join(srcRoot, 'utils/keyboardAudio.js').replace(/\\/g, '/')}';
+
+globalThis.__AUDIO_API__ = keyboardAudio;
 
 const obs = globalThis.__SOUND_OBS__ = {
   latest: null,
@@ -252,6 +349,7 @@ function SoundConsumer() {
       setSoundProfile: ctx.setSoundProfile,
       setVolume: ctx.setVolume,
       toggleSound: ctx.toggleSound,
+      playClick: ctx.playClick,
     },
   };
   obs.history.push({
@@ -347,7 +445,7 @@ async function createSoundHarness() {
     }
   };
 
-  return { sandbox, settle, unmount };
+  return { sandbox, dom, settle, unmount };
 }
 
 describe('Phase 5.4.1: Cross-Tab Sound Settings Synchronization', () => {
@@ -503,6 +601,104 @@ describe('Phase 5.4.1: Cross-Tab Sound Settings Synchronization', () => {
       assert.equal(h.sandbox.__SOUND_OBS__.latest.soundProfile, 'buckling-spring');
       assert.equal(h.sandbox.__SOUND_OBS__.latest.soundEnabled, true);
       assert.equal(h.sandbox.__SOUND_OBS__.latest.volume, 0.85);
+    } finally {
+      await h.unmount();
+    }
+  });
+
+  it('updates an existing masterGainNode across cross-tab volume transitions (0.75 -> 0.25 -> dup 0.25 -> 0 -> 0.85) without allocating AudioContexts or nodes', async () => {
+    const h = await createSoundHarness();
+    try {
+      h.sandbox.__MOUNT_SOUND__();
+      await h.settle();
+
+      // Initialize AudioContext + masterGainNode at default 0.75 via keystroke
+      h.sandbox.__SOUND_OBS__.latest.actions.playClick(false);
+      assert.equal(h.dom.audioTracker.contextsCreated, 1);
+      assert.deepEqual(h.dom.audioTracker.masterGainValues, [0.75]);
+      h.dom.audioTracker.resetCounters();
+
+      const fireCrossTab = async (payloadObj) => {
+        const raw = JSON.stringify(payloadObj);
+        h.sandbox.localStorage.setItem('keyflow_keyboard_sound_settings_v1', raw);
+        h.sandbox.dispatchEvent(
+          new h.sandbox.StorageEvent('storage', { key: 'keyflow_keyboard_sound_settings_v1', newValue: raw })
+        );
+        await h.settle();
+      };
+
+      // 1. Cross-tab volume 0.75 -> 0.25 updates existing masterGain immediately with 0 allocations
+      await fireCrossTab({ enabled: true, profile: 'mechanical-blue', volume: 0.25 });
+      assert.equal(h.sandbox.__SOUND_OBS__.latest.volume, 0.25);
+      assert.equal(h.sandbox.__AUDIO_API__.getSoundSettings().volume, 0.25);
+      assert.equal(h.dom.audioTracker.contextsCreated, 1);
+      assert.equal(h.dom.audioTracker.totalSynthesisNodes, 0);
+      assert.deepEqual(h.dom.audioTracker.masterGainValues, [0.25]);
+
+      // 2. Duplicate identical event must not trigger redundant gain updates
+      await fireCrossTab({ enabled: true, profile: 'mechanical-blue', volume: 0.25 });
+      assert.equal(h.dom.audioTracker.gainSetCalls, 1);
+
+      // 3. Cross-tab volume 0.25 -> 0 updates gain to 0 and skips keystroke synthesis
+      await fireCrossTab({ enabled: true, profile: 'mechanical-blue', volume: 0 });
+      assert.equal(h.sandbox.__SOUND_OBS__.latest.volume, 0);
+      assert.deepEqual(h.dom.audioTracker.masterGainValues, [0.25, 0]);
+      h.sandbox.__SOUND_OBS__.latest.actions.playClick(false);
+      assert.equal(h.dom.audioTracker.totalSynthesisNodes, 0);
+
+      // 4. Cross-tab volume 0 -> 0.85 restores synthesis with updated gain 0.85 on reused AudioContext
+      await fireCrossTab({ enabled: true, profile: 'mechanical-blue', volume: 0.85 });
+      assert.equal(h.sandbox.__SOUND_OBS__.latest.volume, 0.85);
+      assert.deepEqual(h.dom.audioTracker.masterGainValues, [0.25, 0, 0.85]);
+      h.sandbox.__SOUND_OBS__.latest.actions.playClick(false);
+      assert.equal(h.dom.audioTracker.contextsCreated, 1);
+      assert.ok(h.dom.audioTracker.oscNodes > 0);
+    } finally {
+      await h.unmount();
+    }
+  });
+
+  it('never allocates AudioContext on storage events when uninitialized, handles suspended contexts safely, and ignores invalid events', async () => {
+    const h = await createSoundHarness();
+    try {
+      h.sandbox.__MOUNT_SOUND__();
+      await h.settle();
+
+      // Without an AudioContext, cross-tab volume changes create zero contexts or synthesis nodes
+      for (const vol of [0.25, 0, 0.85]) {
+        const raw = JSON.stringify({ enabled: true, profile: 'mechanical-blue', volume: vol });
+        h.sandbox.localStorage.setItem('keyflow_keyboard_sound_settings_v1', raw);
+        h.sandbox.dispatchEvent(
+          new h.sandbox.StorageEvent('storage', { key: 'keyflow_keyboard_sound_settings_v1', newValue: raw })
+        );
+        await h.settle();
+      }
+      assert.equal(h.dom.audioTracker.contextsCreated, 0);
+      assert.equal(h.dom.audioTracker.totalSynthesisNodes, 0);
+
+      // Initialize AudioContext, then suspend it
+      h.sandbox.__SOUND_OBS__.latest.actions.playClick(false);
+      assert.equal(h.dom.audioTracker.contextsCreated, 1);
+      await h.dom.audioTracker.contexts[0].suspend();
+      assert.equal(h.dom.audioTracker.contexts[0].state, 'suspended');
+      h.dom.audioTracker.resetCounters();
+
+      // Cross-tab update on suspended context updates masterGain safely without resuming or allocating
+      const suspRaw = JSON.stringify({ enabled: true, profile: 'mechanical-blue', volume: 0.3 });
+      h.sandbox.localStorage.setItem('keyflow_keyboard_sound_settings_v1', suspRaw);
+      h.sandbox.dispatchEvent(
+        new h.sandbox.StorageEvent('storage', { key: 'keyflow_keyboard_sound_settings_v1', newValue: suspRaw })
+      );
+      await h.settle();
+      assert.deepEqual(h.dom.audioTracker.masterGainValues, [0.3]);
+      assert.equal(h.dom.audioTracker.contexts[0].state, 'suspended');
+
+      // Corrupted JSON and unrelated keys are ignored safely without changing volume or gain
+      h.sandbox.dispatchEvent(new h.sandbox.StorageEvent('storage', { key: 'keyflow_keyboard_sound_settings_v1', newValue: '{corrupt-json' }));
+      h.sandbox.dispatchEvent(new h.sandbox.StorageEvent('storage', { key: 'keyflow_keyboard_sound_settings', newValue: JSON.stringify({ volume: 0.1 }) }));
+      await h.settle();
+      assert.equal(h.sandbox.__SOUND_OBS__.latest.volume, 0.3);
+      assert.deepEqual(h.dom.audioTracker.masterGainValues, [0.3]);
     } finally {
       await h.unmount();
     }
