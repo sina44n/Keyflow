@@ -6,8 +6,8 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { Loader2, ArrowLeft, Gamepad2 } from 'lucide-react';
-import { Button } from '../../common/Button';
+import { ArrowLeft } from 'lucide-react';
+import { StickmanLoader } from '../../common/StickmanLoader';
 
 export const ArcadeGameLoadingScreen = ({ onCancel = null, gameTitle = 'Arcade Arena' }) => {
   const [stageIndex, setStageIndex] = useState(0);
@@ -32,21 +32,11 @@ export const ArcadeGameLoadingScreen = ({ onCancel = null, gameTitle = 'Arcade A
       role="status"
       aria-live="polite"
     >
-      <div className="relative">
-        <div className="w-16 h-16 rounded-2xl bg-[var(--accent)]/10 border border-[var(--accent)]/30 flex items-center justify-center text-[var(--accent)]">
-          <Gamepad2 className="w-8 h-8 animate-pulse" />
-        </div>
-        <Loader2 className="w-6 h-6 text-[var(--accent)] animate-spin absolute -bottom-2 -right-2 bg-[var(--bg-elevated)] rounded-full p-0.5" />
-      </div>
-
-      <div className="space-y-2 max-w-sm">
-        <h3 className="text-base font-bold text-[var(--text-primary)]">
-          Preparing {gameTitle}
-        </h3>
-        <p className="text-xs font-mono text-[var(--text-secondary)] min-h-[1.5rem] transition-all">
-          {stages[stageIndex]}
-        </p>
-      </div>
+      <StickmanLoader
+        size="md"
+        message={`Preparing ${gameTitle}`}
+        submessage={stages[stageIndex]}
+      />
 
       {onCancel && (
         <button

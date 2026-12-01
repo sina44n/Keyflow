@@ -8,7 +8,7 @@ import React, { useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { adminApi } from '../adminApi';
-import { Loader2 } from 'lucide-react';
+import { StickmanLoader } from '../../components/common/StickmanLoader';
 
 const OWNER_EMAIL = 'sina44n07@gmail.com';
 
@@ -64,13 +64,8 @@ export const AdminRouteGuard = ({ children }) => {
 
   if (isSyncing || isLoading || isVerifying) {
     return (
-      <div className="min-h-screen bg-[#F7F7FC] flex flex-col items-center justify-center text-[#29243B]">
-        <div className="flex items-center space-x-3 bg-white border border-[#E8E5F0] px-6 py-4 rounded-xl shadow-sm">
-          <Loader2 className="w-5 h-5 animate-spin text-[#7357D9]" />
-          <span className="text-xs font-semibold text-[#29243B] tracking-wide">
-            Verifying Super Admin Privileges...
-          </span>
-        </div>
+      <div className="min-h-screen bg-[var(--bg-main)] flex flex-col items-center justify-center text-[var(--text-primary)]">
+        <StickmanLoader size="md" message="Verifying Super Admin Privileges..." />
       </div>
     );
   }

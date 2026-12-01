@@ -9,6 +9,7 @@
 import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
+import { StickmanLoader } from '../common/StickmanLoader';
 
 export const ProtectedRoute = ({ children }) => {
   const { isAuthenticated, isLoading, isSigningOut } = useAuth();
@@ -22,14 +23,11 @@ export const ProtectedRoute = ({ children }) => {
   // Still checking token validity or completing active sign-out — show loading
   if (isLoading || isSigningOut) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-main)]">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-10 h-10 border-3 border-[var(--border)] border-t-[var(--accent)] rounded-full animate-spin" />
-          <p className="text-sm text-[var(--text-muted)] font-mono">
-            {isSigningOut ? 'Signing out...' : 'Verifying session...'}
-          </p>
-        </div>
-      </div>
+      <StickmanLoader
+        fullScreen
+        size="md"
+        message={isSigningOut ? 'Signing out...' : 'Verifying session...'}
+      />
     );
   }
 

@@ -67,6 +67,7 @@ import {
 export { AUTO_PAUSE_INACTIVITY_MS, isValidTypingKey };
 import TelemetryProfileModal from '../components/telemetry/TelemetryProfileModal';
 import { DedicatedResultsScreen, calculateConsistency } from '../components/workstation/DedicatedResultsScreen';
+import { StickmanLoader } from '../components/common/StickmanLoader';
 
 const PRACTICE_PASSAGES = [
   {
@@ -2637,12 +2638,12 @@ export const WorkstationPage = () => {
               activeCompetition={activeCompetition}
             />
           ) : isCompleted && activeCompetition ? (
-            <div className="flex flex-col items-center justify-center py-20 px-6 space-y-4 text-center rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border)] shadow-sm animate-fade-in font-mono">
-              <div className="w-10 h-10 rounded-full border-3 border-[var(--accent)]/30 border-t-[var(--accent)] animate-spin" />
-              <div className="space-y-1">
-                <div className="text-base font-bold text-[var(--text-primary)]">Tallying competition results...</div>
-                <div className="text-xs text-[var(--text-muted)]">Navigating directly to Champions Leaderboard</div>
-              </div>
+            <div className="flex flex-col items-center justify-center py-20 px-6 rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border)] shadow-sm animate-fade-in">
+              <StickmanLoader
+                size="md"
+                message="Tallying competition results..."
+                submessage="Navigating directly to Champions Leaderboard"
+              />
             </div>
           ) : (
             <>

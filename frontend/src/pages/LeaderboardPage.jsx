@@ -23,6 +23,7 @@ import { LeaderboardChart } from '../components/leaderboard/LeaderboardChart';
 import { LeaderboardTable } from '../components/leaderboard/LeaderboardTable';
 import { LeaderboardCompetitions } from '../components/leaderboard/LeaderboardCompetitions';
 import { MyRankCard } from '../components/leaderboard/MyRankCard';
+import { StickmanLoader } from '../components/common/StickmanLoader';
 import { Zap, AlertCircle, RefreshCw } from 'lucide-react';
 
 export const LeaderboardPage = () => {
@@ -156,6 +157,13 @@ export const LeaderboardPage = () => {
           onRefresh={fetchLeaderboard}
           timeRemaining={leaderboardData?.stats?.period_time_remaining}
         />
+
+        {/* Initial Telemetry Loading Fallback */}
+        {isLoading && !leaderboardData && (
+          <div className="py-12 flex justify-center items-center">
+            <StickmanLoader size="md" message="Loading Champions Leaderboard..." />
+          </div>
+        )}
 
         {/* Competitive 3-Player Podium (Exact Reference Image 4 Match) */}
         <div className="pt-2">

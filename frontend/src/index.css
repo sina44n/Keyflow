@@ -108,6 +108,8 @@
   --shadow-sm:       0 1px 3px rgba(0,0,0,0.6);
   --shadow-md:       0 4px 16px rgba(0,0,0,0.7);
   --shadow-lg:       0 8px 32px rgba(255,23,68,0.15);
+  --stickman-color:  #F5F7FA;
+  --stickman-ground: #FF1744;
 }
 
 /* ========================================================== */
@@ -188,6 +190,8 @@
   --shadow-sm:       0 1px 3px rgba(0, 0, 0, 0.5);
   --shadow-md:       0 4px 16px rgba(0, 0, 0, 0.7);
   --shadow-lg:       0 8px 32px rgba(0, 0, 0, 0.9);
+  --stickman-color:  #C5FF00;
+  --stickman-ground: #333333;
 }
 
 /* ========================================================== */
@@ -267,6 +271,8 @@
   --shadow-sm:       0 1px 3px rgba(0,0,0,0.6);
   --shadow-md:       0 4px 16px rgba(0,0,0,0.7);
   --shadow-lg:       0 8px 32px rgba(0,0,0,0.8);
+  --stickman-color:  #FFFFFF;
+  --stickman-ground: #444444;
 }
 
 /* ========================================================== */
@@ -346,6 +352,8 @@
   --shadow-sm:       0 1px 3px rgba(45,30,30,0.1);
   --shadow-md:       0 4px 16px rgba(45,30,30,0.15);
   --shadow-lg:       0 8px 32px rgba(45,30,30,0.2);
+  --stickman-color:  #9E2A2B;
+  --stickman-ground: #D5C5B8;
 }
 
 /* ========================================================== */
@@ -425,6 +433,8 @@
   --shadow-sm:       0 1px 3px rgba(0, 0, 0, 0.8);
   --shadow-md:       0 4px 16px rgba(0, 0, 0, 0.85);
   --shadow-lg:       0 8px 32px rgba(2, 8, 23, 0.95);
+  --stickman-color:  #38BDF8;
+  --stickman-ground: #142A46;
 }
 
 /* ========================================================== */
@@ -504,6 +514,8 @@
   --shadow-sm:       0 1px 3px rgba(33, 23, 45, 0.06);
   --shadow-md:       0 4px 16px rgba(33, 23, 45, 0.08);
   --shadow-lg:       0 8px 32px rgba(33, 23, 45, 0.12);
+  --stickman-color:  #32214A;
+  --stickman-ground: #E8E1EE;
 }
 
 /* ========================================================== */
@@ -583,6 +595,8 @@
   --shadow-sm:       0 1px 3px rgba(16, 26, 53, 0.06);
   --shadow-md:       0 4px 16px rgba(16, 26, 53, 0.08);
   --shadow-lg:       0 8px 32px rgba(16, 26, 53, 0.12);
+  --stickman-color:  #173CFF;
+  --stickman-ground: #E8EDF7;
 }
 
 /* ========================================================== */
@@ -662,6 +676,8 @@
   --shadow-sm:       0 1px 3px rgba(0,0,0,0.4);
   --shadow-md:       0 4px 16px rgba(0,0,0,0.5);
   --shadow-lg:       0 8px 32px rgba(0,0,0,0.6);
+  --stickman-color:  #2DD4BF;
+  --stickman-ground: #183B43;
 }
 
 /* ========================================================== */
@@ -741,6 +757,8 @@
   --shadow-sm:       0 1px 3px rgba(0, 0, 0, 0.8);
   --shadow-md:       0 4px 16px rgba(0, 0, 0, 0.85);
   --shadow-lg:       0 8px 32px rgba(0, 0, 0, 0.95);
+  --stickman-color:  #FF5722;
+  --stickman-ground: #333333;
 }
 
 /* ========================================================== */
@@ -820,6 +838,8 @@
   --shadow-sm:       0 1px 3px rgba(76,5,25,0.1);
   --shadow-md:       0 4px 16px rgba(76,5,25,0.15);
   --shadow-lg:       0 8px 32px rgba(76,5,25,0.2);
+  --stickman-color:  #F472B6;
+  --stickman-ground: #3F1F35;
 }
 
 /* ========================================================== */
@@ -899,6 +919,8 @@
   --shadow-sm:       0 1px 3px rgba(31, 29, 23, 0.06);
   --shadow-md:       0 4px 16px rgba(31, 29, 23, 0.08);
   --shadow-lg:       0 8px 32px rgba(31, 29, 23, 0.12);
+  --stickman-color:  #3A3F35;
+  --stickman-ground: #E4DED5;
 }
 
 /* ========================================================== */
@@ -978,6 +1000,8 @@
   --shadow-sm:       0 1px 3px rgba(7,54,66,0.1);
   --shadow-md:       0 4px 16px rgba(7,54,66,0.12);
   --shadow-lg:       0 8px 32px rgba(7,54,66,0.16);
+  --stickman-color:  #073642;
+  --stickman-ground: #D33682;
 }
 
 /* ========================================================== */
@@ -1057,6 +1081,8 @@
   --shadow-sm:       0 1px 3px rgba(69,26,3,0.1);
   --shadow-md:       0 4px 16px rgba(69,26,3,0.12);
   --shadow-lg:       0 8px 32px rgba(69,26,3,0.16);
+  --stickman-color:  #78350F;
+  --stickman-ground: #D8CEC0;
 }
 
 /* ========================================================== */
@@ -1136,6 +1162,8 @@
   --shadow-sm:       0 1px 3px rgba(0,80,100,0.06);
   --shadow-md:       0 4px 16px rgba(0,80,100,0.08);
   --shadow-lg:       0 8px 32px rgba(0,80,100,0.12);
+  --stickman-color:  #008890;
+  --stickman-ground: #D6E8EA;
 }
 
 /* ========================================================== */
@@ -1215,6 +1243,8 @@
   --shadow-sm:       0 1px 3px rgba(9, 71, 58, 0.06);
   --shadow-md:       0 4px 16px rgba(9, 71, 58, 0.10);
   --shadow-lg:       0 8px 32px rgba(9, 71, 58, 0.14);
+  --stickman-color:  #09473A;
+  --stickman-ground: #E2EAE3;
 }
 
 /* ========================================================== */
@@ -1294,6 +1324,8 @@
   --shadow-sm:       0 1px 3px rgba(131,57,32,0.06);
   --shadow-md:       0 4px 16px rgba(131,57,32,0.08);
   --shadow-lg:       0 8px 32px rgba(131,57,32,0.12);
+  --stickman-color:  #2C1E14;
+  --stickman-ground: #F4EACF;
 }
 
 /* ========================================================== */
@@ -1680,3 +1712,77 @@ video.decorative-video::-internal-media-controls-download-button {
 }
 
 
+
+/* ========================================================== */
+/* KEYFLOW STICKMAN LOADER ANIMATIONS & STYLING              */
+/* ========================================================== */
+.stickman-loader-wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.stickman-ground-line {
+  stroke: var(--stickman-ground, var(--stickman-color, currentColor));
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+.stickman-anim-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  stroke: var(--stickman-color, currentColor);
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+  animation-duration: 0.85s;
+  animation-iteration-count: infinite;
+  animation-timing-function: steps(1);
+}
+
+.stickman-fist-pip {
+  fill: var(--stickman-color, currentColor);
+}
+
+@keyframes stickman-frame-0 { 0%, 12.4% { opacity: 1; } 12.5%, 100% { opacity: 0; } }
+@keyframes stickman-frame-1 { 12.5%, 24.9% { opacity: 1; } 0%, 12.4%, 25%, 100% { opacity: 0; } }
+@keyframes stickman-frame-2 { 25%, 37.4% { opacity: 1; } 0%, 24.9%, 37.5%, 100% { opacity: 0; } }
+@keyframes stickman-frame-3 { 37.5%, 49.9% { opacity: 1; } 0%, 37.4%, 50%, 100% { opacity: 0; } }
+@keyframes stickman-frame-4 { 50%, 62.4% { opacity: 1; } 0%, 49.9%, 62.5%, 100% { opacity: 0; } }
+@keyframes stickman-frame-5 { 62.5%, 74.9% { opacity: 1; } 0%, 62.4%, 75%, 100% { opacity: 0; } }
+@keyframes stickman-frame-6 { 75%, 87.4% { opacity: 1; } 0%, 74.9%, 87.5%, 100% { opacity: 0; } }
+@keyframes stickman-frame-7 { 87.5%, 99.9% { opacity: 1; } 0%, 87.4%, 100% { opacity: 0; } }
+
+.stickman-sf-0 { animation-name: stickman-frame-0; }
+.stickman-sf-1 { animation-name: stickman-frame-1; }
+.stickman-sf-2 { animation-name: stickman-frame-2; }
+.stickman-sf-3 { animation-name: stickman-frame-3; }
+.stickman-sf-4 { animation-name: stickman-frame-4; }
+.stickman-sf-5 { animation-name: stickman-frame-5; }
+.stickman-sf-6 { animation-name: stickman-frame-6; }
+.stickman-sf-7 { animation-name: stickman-frame-7; }
+
+@media (prefers-reduced-motion: reduce) {
+  .stickman-anim-frame {
+    animation: none !important;
+  }
+  .stickman-sf-0 {
+    opacity: 1 !important;
+  }
+}
+
+[data-reduced-motion="true"] .stickman-anim-frame,
+.reduced-motion .stickman-anim-frame {
+  animation: none !important;
+}
+
+[data-reduced-motion="true"] .stickman-sf-0,
+.reduced-motion .stickman-sf-0 {
+  opacity: 1 !important;
+}

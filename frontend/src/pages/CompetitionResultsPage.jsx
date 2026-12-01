@@ -46,6 +46,7 @@ import {
 } from 'lucide-react';
 import { competitionAPI } from '../utils/api.js';
 import { useAuth } from '../context/AuthContext';
+import { StickmanLoader } from '../components/common/StickmanLoader';
 
 // Helper component for smooth hexagonal avatar matching Reference Image 2
 const HexagonalAvatar = ({ avatarUrl, displayName, rank, gradientBorder, size = 'w-11 h-11 sm:w-12 sm:h-12' }) => {
@@ -286,12 +287,11 @@ export const CompetitionResultsPage = () => {
 
   if (isLoading) {
     return (
-      <div className="min-h-[80vh] flex flex-col items-center justify-center p-6 bg-[var(--bg-main)] text-[var(--text-primary)]">
-        <RefreshCw className="w-8 h-8 text-amber-500 animate-spin mb-3" />
-        <p className="text-sm font-semibold tracking-wide text-[var(--text-secondary)]">
-          Loading Competition Results...
-        </p>
-      </div>
+      <StickmanLoader
+        fullScreen
+        size="md"
+        message="Loading Competition Results..."
+      />
     );
   }
 

@@ -44,7 +44,28 @@
     </script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div style="min-height: 100vh; width: 100%; padding: 32px; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background-color: var(--bg-main, #050608); color: var(--text-primary, #F5F7FA); font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;">
+        <div class="stickman-loader-wrapper" style="position: relative; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; overflow: hidden; width: 220px; height: 110px;">
+          <svg viewBox="40 15 260 145" style="position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;">
+            <line x1="50" y1="145" x2="290" y2="145" class="stickman-ground-line" style="stroke: var(--stickman-ground, var(--stickman-color, #FF1744)); stroke-width: 2.5; stroke-linecap: round;" />
+          </svg>
+          <svg viewBox="40 15 260 145" class="stickman-anim-frame stickman-sf-0" style="position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke: var(--stickman-color, #F5F7FA); stroke-linecap: round; stroke-linejoin: round; pointer-events: none; opacity: 1;">
+            <circle cx="168" cy="47" r="18" stroke-width="2.8" />
+            <line x1="168" y1="65" x2="165" y2="102" stroke-width="3" />
+            <polyline points="165,102 150,118 133,140" stroke-width="3" />
+            <polyline points="165,102 186,122 203,144" stroke-width="3" />
+            <polyline points="168,70 186,83 198,76" stroke-width="2.6" />
+            <circle cx="198" cy="76" r="2.8" class="stickman-fist-pip" style="fill: var(--stickman-color, #F5F7FA);" />
+            <polyline points="168,70 148,84 135,96" stroke-width="2.6" />
+            <circle cx="135" cy="96" r="2.8" class="stickman-fist-pip" style="fill: var(--stickman-color, #F5F7FA);" />
+          </svg>
+        </div>
+        <p style="margin: 16px 0 0 0; font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: 0.025em; opacity: 0.7;">
+          Loading KEYFLOW...
+        </p>
+      </div>
+    </div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

@@ -6,7 +6,7 @@
  * rendered within KEYFLOW's authentic visual identity and design tokens.
  */
 
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   RotateCcw,
   ArrowRight,
@@ -23,6 +23,68 @@ import {
 
 import { calculateConsistency } from '../../utils/typingFeedback';
 export { calculateConsistency };
+
+const INTERACTIVE_TARGET_SELECTOR =
+  'input, textarea, select, option, button, a[href], summary, details, [contenteditable="true"], [contenteditable=""], [role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="combobox"], [role="listbox"], [role="tab"], [role="switch"], [role="textbox"], [role="searchbox"]';
+
+const EDITABLE_OR_INTERACTIVE_TAGS = new Set([
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+  'OPTION',
+  'BUTTON',
+  'SUMMARY',
+]);
+
+const INTERACTIVE_ROLES = new Set([
+  'button',
+  'link',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'option',
+  'combobox',
+  'listbox',
+  'tab',
+  'switch',
+  'textbox',
+  'searchbox',
+]);
+
+function isEditableOrInteractiveTarget(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'BODY' || tag === 'HTML') return false;
+  if (EDITABLE_OR_INTERACTIVE_TAGS.has(tag)) return true;
+  if (tag === 'A' && (typeof el.hasAttribute !== 'function' || el.hasAttribute('href'))) {
+    return true;
+  }
+  if (el.isContentEditable) return true;
+  if (typeof el.getAttribute === 'function') {
+    const contentEditable = el.getAttribute('contenteditable');
+    if (contentEditable === '' || contentEditable === 'true') return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+  }
+  if (typeof el.closest === 'function' && el.closest(INTERACTIVE_TARGET_SELECTOR)) {
+    return true;
+  }
+  return false;
+}
+
+function isModalOrDialogOpen() {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return false;
+  }
+  return Boolean(
+    document.querySelector(
+      'dialog[open], [role="dialog"], [aria-modal="true"], [role="menu"], .modal-container, [aria-haspopup][aria-expanded="true"]'
+    )
+  );
+}
+
+// Last-resort failsafe if a non-throwing transition silently stalls without unmounting or changing results.
+const STALE_NEXT_DRILL_RECOVERY_MS = 4000;
 
 export const DedicatedResultsScreen = ({
   results,
@@ -56,9 +118,106 @@ export const DedicatedResultsScreen = ({
           }
         }
       }
-    } catch {}
+    } catch { }
     return results || null;
   }, [results]);
+
+  const nextDrillLockRef = useRef(false);
+  const nextDrillUnlockTimerRef = useRef(null);
+  const transitionTokenRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const onNextTestRef = useRef(onNextTest);
+  useEffect(() => {
+    onNextTestRef.current = onNextTest;
+  }, [onNextTest]);
+
+  const isResultsReady = Boolean(onNextTest && activeResults && !activeResults.isLoading);
+
+  const clearUnlockTimer = useCallback(() => {
+    if (nextDrillUnlockTimerRef.current) {
+      clearTimeout(nextDrillUnlockTimerRef.current);
+      nextDrillUnlockTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      transitionTokenRef.current += 1;
+      clearUnlockTimer();
+    };
+  }, [clearUnlockTimer]);
+
+  // Reset the transition lock only on a genuine results transition or leaving ready state
+  // (intentionally ignores inline onNextTest identity changes across unrelated parent re-renders).
+  useEffect(() => {
+    transitionTokenRef.current += 1;
+    nextDrillLockRef.current = false;
+    clearUnlockTimer();
+  }, [results, activeResults, isResultsReady, clearUnlockTimer]);
+
+  const handleNextDrill = useCallback(() => {
+    const callback = onNextTestRef.current;
+    if (!callback || nextDrillLockRef.current) return;
+
+    const token = transitionTokenRef.current + 1;
+    transitionTokenRef.current = token;
+    nextDrillLockRef.current = true;
+    clearUnlockTimer();
+
+    const releaseIfCurrent = () => {
+      clearUnlockTimer();
+      if (isMountedRef.current && transitionTokenRef.current === token) {
+        nextDrillLockRef.current = false;
+      }
+    };
+
+    try {
+      const maybePromise = callback();
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(
+          () => {
+            if (isMountedRef.current && transitionTokenRef.current === token && !nextDrillUnlockTimerRef.current) {
+              nextDrillUnlockTimerRef.current = setTimeout(releaseIfCurrent, STALE_NEXT_DRILL_RECOVERY_MS);
+            }
+          },
+          () => {
+            releaseIfCurrent();
+          }
+        );
+      } else {
+        nextDrillUnlockTimerRef.current = setTimeout(releaseIfCurrent, STALE_NEXT_DRILL_RECOVERY_MS);
+      }
+    } catch (error) {
+      releaseIfCurrent();
+      throw error;
+    }
+  }, [clearUnlockTimer]);
+
+  useEffect(() => {
+    if (!isResultsReady || typeof window === 'undefined') return undefined;
+
+    const handleKeyDown = (e) => {
+      if (!e || e.key !== 'Enter') return;
+      if (e.repeat || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+      if (isModalOrDialogOpen()) return;
+
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (isEditableOrInteractiveTarget(e.target) || isEditableOrInteractiveTarget(activeEl)) {
+        return;
+      }
+
+      e.preventDefault();
+      handleNextDrill();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isResultsReady, handleNextDrill]);
 
   if (!activeResults || activeResults.isLoading) {
     return (
@@ -401,7 +560,7 @@ export const DedicatedResultsScreen = ({
       navigator.clipboard.writeText(summaryText);
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2000);
-    } catch {}
+    } catch { }
   };
 
   return (
@@ -719,7 +878,7 @@ export const DedicatedResultsScreen = ({
         {onNextTest && (
           <button
             type="button"
-            onClick={onNextTest}
+            onClick={handleNextDrill}
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-primary)] hover:border-[var(--accent)] font-semibold text-sm transition-all cursor-pointer"
             title="Next Passage"
           >
