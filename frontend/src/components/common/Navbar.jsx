@@ -41,15 +41,21 @@ import {
   Crown,
   Play,
   Loader2,
+  Download,
 } from 'lucide-react';
 import TelemetryProfileModal from '../telemetry/TelemetryProfileModal';
+import InstallAppModal from '../telemetry/InstallAppModal';
+import { usePwaInstall } from '../../hooks/usePwaInstall';
+import { PWA_INSTALL_STATES } from '../../utils/pwaInstall';
 
 export const Navbar = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [profileTab, setProfileTab] = useState('profile');
+  const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const { installState, canPromptInstall, promptInstall } = usePwaInstall();
   const [hoveredIndex, setHoveredIndex] = useState(null);
   const userMenuRef = useRef(null);
 
@@ -135,6 +141,24 @@ export const Navbar = () => {
     } else {
       navigate('/academy');
     }
+  };
+
+  const handleInstallAppClick = () => {
+    if (installState === PWA_INSTALL_STATES.AVAILABLE && canPromptInstall) {
+      const pendingPrompt = promptInstall();
+      setUserMenuOpen(false);
+      setMobileMenuOpen(false);
+      void pendingPrompt.then((result) => {
+        if (result?.outcome === 'error' || result?.outcome === 'unavailable') {
+          setIsInstallModalOpen(true);
+        }
+      });
+      return;
+    }
+
+    setUserMenuOpen(false);
+    setMobileMenuOpen(false);
+    setIsInstallModalOpen(true);
   };
 
   const handleLogout = async () => {
@@ -296,7 +320,7 @@ export const Navbar = () => {
 
                 {/* Dropdown Menu */}
                 {userMenuOpen && (
-                  <div className="absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] shadow-2xl p-2.5 z-50 animate-in fade-in zoom-in-95 duration-240 font-mono text-xs backdrop-blur-md">
+                  <div className="absolute right-0 top-full mt-2 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-5.5rem)] overflow-y-auto rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] shadow-2xl p-2.5 z-50 animate-in fade-in zoom-in-95 duration-240 font-mono text-xs backdrop-blur-md">
                     <div className="px-3 py-2 border-b border-[var(--border)] mb-1">
                       <div className="font-bold text-[var(--text-primary)] truncate">
                         {user?.profile?.display_name || user?.username}
@@ -381,6 +405,17 @@ export const Navbar = () => {
                           <Shield className="w-3.5 h-3.5 text-sky-400" />
                         </div>
                         <span>Security & Export Data</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleInstallAppClick}
+                        data-testid="navbar-install-app-menu-item"
+                        className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-left text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer"
+                      >
+                        <div className="w-4 h-4 shrink-0 flex items-center justify-center">
+                          <Download className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+                        </div>
+                        <span>Install KEYFLOW App</span>
                       </button>
                     </div>
 
@@ -590,6 +625,15 @@ export const Navbar = () => {
                 </div>
                 <button
                   type="button"
+                  onClick={handleInstallAppClick}
+                  data-testid="mobile-install-app-menu-item"
+                  className="w-full text-left flex items-center gap-2.5 p-2.5 rounded-xl text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] border border-[var(--border)]/60 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-[var(--accent)] shrink-0" aria-hidden="true" />
+                  <span>Install KEYFLOW App</span>
+                </button>
+                <button
+                  type="button"
                   className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] text-sm font-semibold tracking-wide shadow-[0_0_16px_color-mix(in_srgb,var(--accent)_35%,transparent)] transition-all cursor-pointer whitespace-nowrap"
                   onClick={handleContinuePractice}
                 >
@@ -629,11 +673,17 @@ export const Navbar = () => {
 
       {/* Global Authoritative Profile & Settings Modal */}
       {isAuthenticated && (
-        <TelemetryProfileModal
-          isOpen={isProfileOpen}
-          onClose={() => setIsProfileOpen(false)}
-          initialTab={profileTab}
-        />
+        <>
+          <TelemetryProfileModal
+            isOpen={isProfileOpen}
+            onClose={() => setIsProfileOpen(false)}
+            initialTab={profileTab}
+          />
+          <InstallAppModal
+            isOpen={isInstallModalOpen}
+            onClose={() => setIsInstallModalOpen(false)}
+          />
+        </>
       )}
     </header>
   );
