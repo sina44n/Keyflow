@@ -96,8 +96,9 @@ describe('Phase 3: Home Page Content & Interaction Cleanup Regression Suite', ()
 
   describe('3. Button Label Permanent Visibility Verification', () => {
     it('ensures Hero action buttons render visible text without hover dependency', () => {
-      assert.ok(heroSrc.includes("{t('hero.launchWorkstation', 'Launch Workstation')}"), 'Launch Workstation button label must be present');
-      assert.ok(heroSrc.includes("Explore ${totalStages}-Stage Academy"), 'Dynamic Explore Academy button label must be present');
+      assert.ok(heroSrc.includes("{t('hero.launchWorkstation', 'Start Typing Now')}"), 'Start Typing Now button label must be present');
+      assert.ok(heroSrc.includes("{t('hero.exploreAcademy', 'Explore Academy')}"), 'Explore Academy button label must be present');
+      assert.ok(heroSrc.includes('aria-label={`Explore ${totalStages}-Stage Academy`}'), 'Dynamic stage count provenance must remain attached to Academy CTA');
     });
 
     it('ensures CTA action buttons render visible text without hover dependency', () => {

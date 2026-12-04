@@ -29,18 +29,18 @@ describe('KEYFLOW — Home Page Layout Shift Prevention Audit', () => {
   it('3. Verifies left column uses anchored resting top padding on desktop viewports', () => {
     const content = fs.readFileSync(heroPath, 'utf-8');
     assert.ok(
-      content.includes('lg:col-span-5 space-y-6 text-left lg:pt-[112px] xl:pt-[135px]'),
-      'Left column must apply calibrated resting padding (lg:pt-[112px] xl:pt-[135px]) to preserve original visual balance'
+      content.includes('lg:col-span-5 space-y-5 xl:space-y-6 text-left pt-1 lg:pt-5 xl:pt-9'),
+      'Left column must apply anchored top spacing without vertical centering shift'
     );
   });
 
   it('4. Verifies all left-column content elements remain intact', () => {
     const content = fs.readFileSync(heroPath, 'utf-8');
-    assert.ok(content.includes("t('hero.title', 'Type with intuition.')"), 'Headline must remain intact');
-    assert.ok(content.includes("t('hero.titleAccent', 'Flow without friction.')"), 'Headline accent must remain intact');
+    assert.ok(content.includes("t('hero.title', 'Type Faster,')"), 'Headline must remain intact');
+    assert.ok(content.includes("t('hero.titleAccent', 'Achieve More')"), 'Headline accent must remain intact');
     assert.ok(content.includes("t('hero.subtitle'"), 'Subtitle must remain intact');
-    assert.ok(content.includes("t('hero.launchWorkstation', 'Launch Workstation')"), 'Launch button must remain intact');
-    assert.ok(content.includes("t('hero.exploreAcademy'"), 'Explore Academy button must remain intact');
+    assert.ok(content.includes("t('hero.launchWorkstation', 'Start Typing Now')"), 'Start Typing button must remain intact');
+    assert.ok(content.includes("t('hero.exploreAcademy', 'Explore Academy')"), 'Explore Academy button must remain intact');
   });
 
   it('5. Verifies right-column interactive typing workstation and results remain intact', () => {
