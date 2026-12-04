@@ -18,8 +18,10 @@ import {
 import {
   recordLessonResult, calculateStars,
   getGuidePreferences, saveGuidePreferences,
-  getCurrentUserId,
+  getCurrentUserId, getLessonRecord,
 } from '../../utils/lessonProgress';
+import { useFoxMascot } from '../../context/FoxMascotReactContext';
+import { FoxMascot } from '../common/FoxMascot';
 import { recordTelemetrySession } from '../../utils/telemetryStorage';
 import { practiceAPI } from '../../utils/api';
 import { getAuthoritativeFingerForChar } from '../../utils/touchTypingMap';
@@ -305,6 +307,7 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
   unitLabel,
   progressTextRef,
   progressFillRef,
+  mascotState,
 }) {
   return (
     <div className="w-full mb-6 sm:mb-8">
@@ -312,11 +315,14 @@ const LessonProgressBar = React.memo(function LessonProgressBar({
         <span className="text-[11px] font-mono tracking-widest uppercase font-semibold text-[var(--text-muted,#64748b)]">
           STAGE {stageId || 1} · LEVEL {lessonNum} ({lessonId}) · {unitLabel || 'WORD ACCURACY'}
         </span>
-        <span
-          ref={progressTextRef}
-          data-no-transition="true"
-          className="text-xs font-mono font-bold text-[var(--accent,#FF1744)]"
-        />
+        <div className="flex items-center gap-2.5 shrink-0">
+          {mascotState && <FoxMascot expression={mascotState} size="xs" className="shrink-0" />}
+          <span
+            ref={progressTextRef}
+            data-no-transition="true"
+            className="text-xs font-mono font-bold text-[var(--accent,#FF1744)]"
+          />
+        </div>
       </div>
 
       <div
@@ -667,6 +673,23 @@ export const LessonPlayer = ({
   const { playClick } = useKeyboardSound();
   const [completedResult, setCompletedResult] = useState(null);
 
+  const {
+    mascotState,
+    setPracticeContext,
+    clearPracticeContext,
+    notifySessionCompleted,
+  } = useFoxMascot();
+  const setPracticeContextRef = useRef(setPracticeContext);
+  setPracticeContextRef.current = setPracticeContext;
+  const clearPracticeContextRef = useRef(clearPracticeContext);
+  clearPracticeContextRef.current = clearPracticeContext;
+  const notifySessionCompletedRef = useRef(notifySessionCompleted);
+  notifySessionCompletedRef.current = notifySessionCompleted;
+  const lessonErrorTimestampsRef = useRef([]);
+  const lessonBurstTriggeredRef = useRef(false);
+  const lessonBreakTriggeredRef = useRef(false);
+  const lessonAccumulatedActiveMsRef = useRef(0);
+
   const viewportRef = useRef(null);
   const textTrackRef = useRef(null);
   const activeCharSpanRef = useRef(null);
@@ -805,6 +828,8 @@ export const LessonPlayer = ({
     }
     completionFiredRef.current = false;
     clearInterval(timerRef.current);
+    lessonErrorTimestampsRef.current = [];
+    lessonBurstTriggeredRef.current = false;
 
     const tText = targetTextRef.current;
     setWindowState({
@@ -1117,6 +1142,37 @@ export const LessonPlayer = ({
     syncFullLessonDom,
   ]);
 
+  useEffect(() => {
+    if (!lesson || isCompleted) {
+      lessonErrorTimestampsRef.current = [];
+      lessonBurstTriggeredRef.current = false;
+      clearPracticeContextRef.current?.();
+      return;
+    }
+    const sIdNum = Number(lesson.stageId || stageId || 1);
+    const lNumInt = Number(lesson.lessonNum || lesson.levelNumber || lessonNum || 1);
+    const existingRecord = getLessonRecord(sIdNum, lNumInt);
+    const retriesWithoutPass = existingRecord && !existingRecord.completed ? Number(existingRecord.attempts || 0) : 0;
+    const isHardStage = sIdNum >= 7 || Boolean(lesson.isAssessment) || lesson.difficulty === 'hard';
+
+    setPracticeContextRef.current?.({
+      isLesson: true,
+      isActive: Boolean(startTime && !isCompleted),
+      isRunning: Boolean(startTime && !isCompleted),
+      isPaused: false,
+      mode: 'lesson',
+      difficulty: isHardStage ? 'hard' : 'normal',
+      isFocusChallenge: Boolean(isHardStage),
+      sameActivityRetriesWithoutProgress: retriesWithoutPass,
+    });
+  }, [lesson, stageId, lessonNum, startTime, isCompleted]);
+
+  useEffect(() => {
+    return () => {
+      clearPracticeContextRef.current?.();
+    };
+  }, []);
+
   // ── Timer ────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (startTime && !isCompleted) {
@@ -1127,6 +1183,21 @@ export const LessonPlayer = ({
         if (nextElapsed !== elapsedSecondsRef.current) {
           elapsedSecondsRef.current = nextElapsed;
           updateLessonHudDom();
+        }
+        if (!lessonBreakTriggeredRef.current) {
+          const cumulativeMs = lessonAccumulatedActiveMsRef.current + totalMs;
+          if (cumulativeMs >= 45 * 60 * 1000) {
+            lessonBreakTriggeredRef.current = true;
+            setPracticeContextRef.current?.({ continuousPracticeMs: cumulativeMs });
+          }
+        }
+        if (lessonBurstTriggeredRef.current) {
+          const lastErrTs = lessonErrorTimestampsRef.current[lessonErrorTimestampsRef.current.length - 1] || 0;
+          if (Date.now() - lastErrTs > 15000) {
+            lessonBurstTriggeredRef.current = false;
+            lessonErrorTimestampsRef.current = [];
+            setPracticeContextRef.current?.({ recentErrorBurstCount: 0 });
+          }
         }
       }, 500);
     } else {
@@ -1355,6 +1426,16 @@ export const LessonPlayer = ({
         runningMistakes += 1;
         correctedIndicesRef.current.add(i);
         if (!isBulkInput) playClick(true);
+        const errTs = Date.now();
+        const errList = lessonErrorTimestampsRef.current;
+        errList.push(errTs);
+        while (errList.length > 0 && errTs - errList[0] > 15000) {
+          errList.shift();
+        }
+        if (!lessonBurstTriggeredRef.current && errList.length >= 5) {
+          lessonBurstTriggeredRef.current = true;
+          setPracticeContextRef.current?.({ recentErrorBurstCount: errList.length });
+        }
       }
     }
     if (isBulkInput && addedStrokes > 0) {
@@ -1569,6 +1650,16 @@ export const LessonPlayer = ({
           });
         } catch { /* storage fallback */ }
       }
+      lessonAccumulatedActiveMsRef.current += Math.round(totalActiveMsRef.current || (finalDuration * 1000));
+      notifySessionCompletedRef.current?.({
+        wpm: finalWpm,
+        accuracy: finalAccuracy,
+        durationSeconds: finalDuration,
+        totalChars: finalTotalValid,
+        passed,
+        rareUnlock: Boolean(passed && lNum >= 700),
+        rareUnlockId: passed && lNum >= 700 ? `stage_unlock_${sId}_${lNum}` : null,
+      });
     }
   }, [isCompleted, targetText, playClick, lesson]);
 
@@ -1717,6 +1808,7 @@ export const LessonPlayer = ({
           unitLabel={lesson.unitLabel}
           progressTextRef={progressTextRef}
           progressFillRef={progressFillRef}
+          mascotState={mascotState}
         />
 
         {/* ── SEAMLESS FLOATING PASSAGE CANVAS (Fixed-Geometry Pill + Single Compositor Caret) ── */}

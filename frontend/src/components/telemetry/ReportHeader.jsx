@@ -9,6 +9,8 @@ import {
   User,
 } from 'lucide-react';
 import { useI18n } from '../../i18n/I18nContext';
+import { useFoxMascot } from '../../context/FoxMascotReactContext';
+import { FoxMascot } from '../common/FoxMascot';
 
 export const ReportHeader = ({
   activeReport,
@@ -25,6 +27,7 @@ export const ReportHeader = ({
   onOpenProfile,
 }) => {
   const { t } = useI18n();
+  const { mascotState } = useFoxMascot();
   const [goalModalOpen, setGoalModalOpen] = useState(false);
   const [selectedGoal, setSelectedGoal] = useState(goalMinutes || 30);
 
@@ -50,10 +53,16 @@ export const ReportHeader = ({
     <div className="space-y-6">
       {/* Top Title & Metadata Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[var(--border)] pb-6">
-        <div>
-          <h1 className="text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-[var(--text-primary)]">
-            {t('telemetry.title') || 'Scientific Keystroke Intelligence'}
-          </h1>
+        <div className="flex items-center gap-3.5 min-w-0">
+          <FoxMascot expression={mascotState} size="sm" />
+          <div className="min-w-0">
+            <h1 className="text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-[var(--text-primary)]">
+              {t('telemetry.title') || 'Scientific Keystroke Intelligence'}
+            </h1>
+            <p className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+              {mascotState.title} • {mascotState.message}
+            </p>
+          </div>
         </div>
 
         {/* Global Action Tools */}

@@ -37,6 +37,17 @@ import {
   calculateNetWpm,
 } from '../../utils/speedometerEngine';
 import { calculateStars, getLessonRecord } from '../../utils/lessonProgress';
+import { useFoxMascot } from '../../context/FoxMascotReactContext';
+import { FoxMascot } from '../common/FoxMascot';
+
+const AcademyMascotStrip = () => {
+  const { mascotState } = useFoxMascot();
+  return (
+    <div className="mt-2 inline-flex items-center px-3 py-1 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-sm">
+      <FoxMascot expression={mascotState} size="xs" showCaption />
+    </div>
+  );
+};
 
 /**
  * Prominent 3D Golden Star with ambient bloom and subtle facet depth.
@@ -369,6 +380,7 @@ export const AcademyResultsScreen = ({
             </>
           )}
         </div>
+        <AcademyMascotStrip />
       </div>
 
       {/* ── Main Speedometer Viewport (Large, Prominent, Semicircular Dome) ── */}

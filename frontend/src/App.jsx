@@ -6,7 +6,7 @@
  * Exposes public landing and masterpiece authentication pages.
  */
 
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import './App.css';
 import { BrowserRouter, Routes, Route, useParams, useNavigate, Navigate, useLocation } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
@@ -48,11 +48,14 @@ import { ClerkProvider } from '@clerk/react';
 import { AuthenticateWithRedirectCallback } from '@clerk/react';
 import { ScrollToTop } from './components/common/ScrollToTop';
 import { getClerkPublishableKey, getClerkEnvironmentStatus } from './utils/clerkEnv';
+import { shouldActivateClerkOnBoot } from './utils/clerkBootPolicy';
 import { PlatformConfigProvider, usePlatformConfig } from './context/PlatformConfigContext';
 import { useAuth } from './context/AuthContext';
 import { AnnouncementBanner } from './components/common/AnnouncementBanner';
 import { MaintenanceScreen } from './components/common/MaintenanceScreen';
 import { MaintenanceAlertBadge } from './components/common/MaintenanceAlertBadge';
+import { FoxMascotProvider } from './context/FoxMascotContext';
+import { FoxMascotWelcomeBanner } from './components/common/FoxMascotWelcomeBanner';
 
 const CLERK_PUBLISHABLE_KEY =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_CLERK_PUBLISHABLE_KEY
@@ -139,6 +142,7 @@ const AppShell = ({ children }) => {
           {isMaintenanceMode && isSuperAdmin && <MaintenanceAlertBadge />}
           <Navbar />
           {!isAuthRoute && <AnnouncementBanner />}
+          {!isAuthRoute && <FoxMascotWelcomeBanner />}
           <div className={`flex-1 flex flex-col ${isAuthRoute ? 'relative z-10' : ''}`}>
             <Suspense fallback={<PageLoadingFallback />}>
               {children}
@@ -153,13 +157,97 @@ const AppShell = ({ children }) => {
   );
 };
 
+/**
+ * Isolates ClerkProvider initialization to auth routes, OAuth/handshake callbacks,
+ * protected routes (when not in dev preview), and active Clerk sessions.
+ * Keeps ThemeProvider, SoundProvider, PlatformConfigProvider, and BrowserRouter mounted
+ * above this boundary so SPA guest-to-login transitions never reset root state or history.
+ */
+const ClerkActivationBoundary = ({ clerkConfigured, children }) => {
+  const location = useLocation();
+  const shouldActivateForLocation = shouldActivateClerkOnBoot({
+    isClerkConfigured: clerkConfigured,
+    pathname: location.pathname,
+    search: location.search,
+    hash: location.hash,
+  });
+
+  // One-way monotonic latch: once ClerkProvider mounts in a browser session, keep it
+  // mounted for the remainder of the session so logout and navigation never tear down
+  // IsomorphicClerk's singleton instance.
+  const [clerkLatched, setClerkLatched] = useState(() =>
+    Boolean(clerkConfigured && shouldActivateForLocation),
+  );
+
+  useEffect(() => {
+    if (clerkConfigured && shouldActivateForLocation && !clerkLatched) {
+      setClerkLatched(true);
+    }
+  }, [clerkConfigured, shouldActivateForLocation, clerkLatched]);
+
+  useEffect(() => {
+    if (!clerkConfigured || clerkLatched || typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const handleStorageChange = (event) => {
+      if (event.key === 'keyflow_current_user_id' && event.newValue) {
+        setClerkLatched(true);
+      }
+    };
+
+    window.addEventListener('storage', handleStorageChange);
+    return () => {
+      window.removeEventListener('storage', handleStorageChange);
+    };
+  }, [clerkConfigured, clerkLatched]);
+
+  const activateClerk = useCallback(() => {
+    if (clerkConfigured) {
+      setClerkLatched(true);
+    }
+  }, [clerkConfigured]);
+
+  const isClerkActive = Boolean(clerkConfigured && (clerkLatched || shouldActivateForLocation));
+
+  if (clerkConfigured && isClerkActive) {
+    return (
+      <ClerkProvider publishableKey={CLERK_PUBLISHABLE_KEY}>
+        <AuthProvider isClerkConfigured={true}>
+          <I18nProvider>
+            <FoxMascotProvider>{children}</FoxMascotProvider>
+          </I18nProvider>
+        </AuthProvider>
+      </ClerkProvider>
+    );
+  }
+
+  if (clerkConfigured) {
+    return (
+      <AuthProvider isClerkConfigured={true} isClerkActive={false} onActivateClerk={activateClerk}>
+        <I18nProvider>
+          <FoxMascotProvider>{children}</FoxMascotProvider>
+        </I18nProvider>
+      </AuthProvider>
+    );
+  }
+
+  return (
+    <AuthProvider isClerkConfigured={false}>
+      <I18nProvider>
+        <FoxMascotProvider>{children}</FoxMascotProvider>
+      </I18nProvider>
+    </AuthProvider>
+  );
+};
+
 function App() {
-  const router = (
+  return (
     <ThemeProvider>
       <SoundProvider>
-        <I18nProvider>
-          <PlatformConfigProvider>
-            <BrowserRouter>
+        <PlatformConfigProvider>
+          <BrowserRouter>
+            <ClerkActivationBoundary clerkConfigured={isClerkConfigured}>
               <ScrollToTop />
               <AppShell>
               <Routes>
@@ -285,23 +373,13 @@ function App() {
                 <Route path="/curriculum" element={<Navigate to="/academy" replace />} />
                 <Route path="*" element={<LandingPage />} />
               </Routes>
-            </AppShell>
+              </AppShell>
+            </ClerkActivationBoundary>
           </BrowserRouter>
-          </PlatformConfigProvider>
-        </I18nProvider>
+        </PlatformConfigProvider>
       </SoundProvider>
     </ThemeProvider>
   );
-
-  if (isClerkConfigured) {
-    return (
-      <ClerkProvider publishableKey={CLERK_PUBLISHABLE_KEY}>
-        <AuthProvider isClerkConfigured={true}>{router}</AuthProvider>
-      </ClerkProvider>
-    );
-  }
-
-  return <AuthProvider isClerkConfigured={false}>{router}</AuthProvider>;
 }
 
 export default App;

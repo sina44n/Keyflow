@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 
 import { calculateConsistency } from '../../utils/typingFeedback';
+import { useFoxMascot } from '../../context/FoxMascotReactContext';
+import { FoxMascot } from '../common/FoxMascot';
 export { calculateConsistency };
 
 const INTERACTIVE_TARGET_SELECTOR =
@@ -96,6 +98,7 @@ export const DedicatedResultsScreen = ({
   activeCompetition,
 }) => {
   const [hoveredPoint, setHoveredPoint] = useState(null);
+  const { mascotState } = useFoxMascot();
   const [copiedLink, setCopiedLink] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const chartSvgRef = useRef(null);
@@ -565,6 +568,13 @@ export const DedicatedResultsScreen = ({
 
   return (
     <div className="w-full max-w-5xl mx-auto py-6 sm:py-10 space-y-8 animate-in fade-in duration-260 ease-[cubic-bezier(0.22,1,0.36,1)] font-mono">
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-sm">
+        <FoxMascot expression={mascotState} size="sm" showCaption />
+        <span className="text-[11px] font-mono uppercase tracking-wider text-[var(--text-muted)] shrink-0">
+          Session Summary
+        </span>
+      </div>
+
       {/* Top Main Results Block: Left Stats + Right WPM Graph */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center bg-[var(--bg-surface)] p-6 sm:p-8 rounded-3xl border border-[var(--border)] shadow-xl relative overflow-hidden">
         {/* Left Column: Big Net WPM & Accuracy */}

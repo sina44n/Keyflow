@@ -50,6 +50,14 @@ import { recordTelemetrySession } from '../utils/telemetryStorage';
 import { generateCustomTypingPrompt } from '../utils/textUtilities';
 import { getAuthoritativeFingerForChar } from '../utils/touchTypingMap';
 import { useUniversalTypingFocus } from '../utils/useUniversalTypingFocus';
+import {
+  probeTypingTrackFontMetrics,
+  subscribeToFontLayoutChanges,
+} from '../utils/workstationFontSync';
+import {
+  readReducedMotionSnapshot,
+  subscribeToReducedMotionPreference,
+} from '../utils/reducedMotionPreference';
 
 // New Workstation modular components
 import { WorkstationToolbar } from '../components/workstation/WorkstationToolbar';
@@ -65,9 +73,19 @@ import {
 } from '../utils/workstationAutoPause';
 
 export { AUTO_PAUSE_INACTIVITY_MS, isValidTypingKey };
+
+function setHudTextIfChanged(el, nextValue) {
+  if (!el) return false;
+  const nextStr = String(nextValue);
+  if (el.textContent === nextStr) return false;
+  el.textContent = nextStr;
+  return true;
+}
 import TelemetryProfileModal from '../components/telemetry/TelemetryProfileModal';
 import { DedicatedResultsScreen, calculateConsistency } from '../components/workstation/DedicatedResultsScreen';
 import { StickmanLoader } from '../components/common/StickmanLoader';
+import { useFoxMascot } from '../context/FoxMascotReactContext';
+import { FoxMascot } from '../components/common/FoxMascot';
 
 const PRACTICE_PASSAGES = [
   {
@@ -162,7 +180,7 @@ const WorkstationCharacterSpan = React.memo(function WorkstationCharacterSpan({
   index,
   char,
   feedbackClassName,
-  isCurrent,
+  charStatus,
   registerSpanRef,
 }) {
   const bindRef = useCallback(
@@ -176,7 +194,7 @@ const WorkstationCharacterSpan = React.memo(function WorkstationCharacterSpan({
     <span
       ref={bindRef}
       className={`${feedbackClassName} typing-char`}
-      style={isCurrent ? { color: 'var(--text-primary)' } : undefined}
+      data-char-status={charStatus}
     >
       {char === '\n' ? '↵\n' : char}
     </span>
@@ -207,7 +225,7 @@ const WorkstationChunk = React.memo(
               index={idx}
               char={char}
               feedbackClassName={visual.isCurrent ? 'char-untyped' : visual.className.replace(' typing-char', '')}
-              isCurrent={visual.isCurrent}
+              charStatus={visual.status}
               registerSpanRef={registerSpanRef}
             />
           );
@@ -325,14 +343,14 @@ const WorkstationTextTrack = React.memo(function WorkstationTextTrack({
 
 // Isolated leaf bridge so KeyboardGuide/Hand3DGuide updates trigger ZERO React renders on typing
 const WorkstationGuideSection = React.memo(
-  React.forwardRef(function WorkstationGuideSection({ initialTargetChar, isVisible, handGuideVisible }, ref) {
+  React.forwardRef(function WorkstationGuideSection({ initialTargetChar, isVisible, handGuideVisible, reducedMotion }, ref) {
     const innerBridgeRef = useRef(null);
 
     const handleBridgeReady = useCallback((api) => {
       innerBridgeRef.current = api;
     }, []);
 
-    const sync = useCallback((targetChar, lastKeystroke = null) => {
+    const sync = useCallback((targetChar, lastKeystroke) => {
       innerBridgeRef.current?.sync(targetChar, lastKeystroke);
     }, []);
 
@@ -344,11 +362,55 @@ const WorkstationGuideSection = React.memo(
         lastKeystroke={null}
         isVisible={isVisible}
         handGuideVisible={handGuideVisible}
+        reducedMotion={reducedMotion}
         onBridgeReady={handleBridgeReady}
       />
     );
   })
 );
+
+// Memoized uncontrolled typing input prevents unrelated WorkstationPage commits (startTime/scroll) from running React updateInput DOM mutations
+const WorkstationTypingInput = React.memo(function WorkstationTypingInput({
+  inputRef,
+  isCompleted,
+  onChange,
+  syncInputCaret,
+  onBlur,
+  onCompositionStart,
+  onCompositionEnd,
+  onKeyDown,
+  onPaste,
+}) {
+  return (
+    <input
+      ref={inputRef}
+      data-testid="workstation-typing-input"
+      type="text"
+      defaultValue=""
+      onChange={onChange}
+      onClick={syncInputCaret}
+      onSelect={syncInputCaret}
+      onFocus={syncInputCaret}
+      onBlur={onBlur}
+      onKeyUp={syncInputCaret}
+      onCompositionStart={onCompositionStart}
+      onCompositionEnd={onCompositionEnd}
+      onKeyDown={(e) => {
+        if (isCompleted) return;
+        onKeyDown(e);
+      }}
+      disabled={isCompleted}
+      onPaste={onPaste}
+      className="absolute inset-0 opacity-0 cursor-default pointer-events-auto z-10"
+      autoFocus
+      autoComplete="off"
+      autoCorrect="off"
+      autoCapitalize="off"
+      spellCheck={false}
+      aria-label="Type the passage text here"
+    />
+  );
+});
 
 export const WorkstationPage = () => {
   const navigate = useNavigate();
@@ -440,6 +502,31 @@ export const WorkstationPage = () => {
   const switchCharCountRef = useRef(null);
   const switchWordCountRef = useRef(null);
 
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(() => readReducedMotionSnapshot());
+  const prefersReducedMotionRef = useRef(prefersReducedMotion);
+  const handleInputChangeRef = useRef(null);
+  const handleResumeRef = useRef(null);
+
+  const {
+    mascotState,
+    setPracticeContext,
+    clearPracticeContext,
+    notifySessionCompleted,
+  } = useFoxMascot();
+  const setPracticeContextRef = useRef(setPracticeContext);
+  setPracticeContextRef.current = setPracticeContext;
+  const clearPracticeContextRef = useRef(clearPracticeContext);
+  clearPracticeContextRef.current = clearPracticeContext;
+  const notifySessionCompletedRef = useRef(notifySessionCompleted);
+  notifySessionCompletedRef.current = notifySessionCompleted;
+  const activeCompetitionRef = useRef(activeCompetition);
+  activeCompetitionRef.current = activeCompetition;
+  const foxErrorTimestampsRef = useRef([]);
+  const foxBurstTriggeredRef = useRef(false);
+  const foxCompFinalTriggeredRef = useRef(false);
+  const foxBreakTriggeredRef = useRef(false);
+  const foxAccumulatedActiveMsRef = useRef(0);
+
   const [trackRenderState, setTrackRenderState] = useState(() => ({
     version: 0,
     snapshotTyped: '',
@@ -491,7 +578,7 @@ export const WorkstationPage = () => {
       keyboardGuideOnRef.current = next;
       saveGuidePreferences(next, handGuideOnRef.current);
       if (userRef.current?.id) {
-        profileAPI.updatePreferences({ keyboard_visual_enabled: next }).catch(() => {});
+        profileAPI.updatePreferences({ keyboard_visual_enabled: next }).catch(() => { });
       }
       return next;
     });
@@ -506,7 +593,7 @@ export const WorkstationPage = () => {
       handGuideOnRef.current = next;
       saveGuidePreferences(keyboardGuideOnRef.current, next);
       if (userRef.current?.id) {
-        profileAPI.updatePreferences({ hand_guide_enabled: next }).catch(() => {});
+        profileAPI.updatePreferences({ hand_guide_enabled: next }).catch(() => { });
       }
       return next;
     });
@@ -557,7 +644,7 @@ export const WorkstationPage = () => {
           }
         }
       }
-    } catch {}
+    } catch { }
     return false;
   });
 
@@ -572,7 +659,7 @@ export const WorkstationPage = () => {
           }
         }
       }
-    } catch {}
+    } catch { }
     return null;
   });
 
@@ -584,23 +671,59 @@ export const WorkstationPage = () => {
   const pendingKeystrokeRef = useRef(null);
   const cachedPacingSpansRef = useRef(null);
 
-  // Pinned caret synchronization: keeps input selection range strictly pinned to end of typed string
-  const syncInputCaret = useCallback(() => {
-    if (inputRef.current) {
-      const len = inputRef.current.value.length;
-      try {
-        inputRef.current.setSelectionRange(len, len);
-      } catch {}
+  const isInputComposingRef = useRef(false);
+  const compositionInterruptedOnBlurRef = useRef(false);
+
+  const pinInputSelectionToEnd = useCallback((el) => {
+    if (!el || isInputComposingRef.current) return;
+    const len = el.value.length;
+    // Skip redundant setSelectionRange() writes when HTML5 selection is already collapsed at end
+    if (
+      typeof el.selectionStart === 'number' &&
+      typeof el.selectionEnd === 'number' &&
+      el.selectionStart === len &&
+      el.selectionEnd === len
+    ) {
+      return;
     }
+    try {
+      el.setSelectionRange(len, len);
+    } catch { }
   }, []);
 
+  // Pinned caret synchronization: keeps input selection range strictly pinned to end of typed string
+  const syncInputCaret = useCallback(() => {
+    pinInputSelectionToEnd(inputRef.current);
+  }, [pinInputSelectionToEnd]);
+
   const focusInputAndSyncCaret = useCallback(() => {
-    if (inputRef.current) {
-      inputRef.current.focus();
-      const len = inputRef.current.value.length;
-      try {
-        inputRef.current.setSelectionRange(len, len);
-      } catch {}
+    const el = inputRef.current;
+    if (el) {
+      el.focus();
+      if (compositionInterruptedOnBlurRef.current) {
+        isInputComposingRef.current = false;
+        compositionInterruptedOnBlurRef.current = false;
+      }
+      pinInputSelectionToEnd(el);
+    }
+  }, [pinInputSelectionToEnd]);
+
+  const handleCompositionStart = useCallback(() => {
+    isInputComposingRef.current = true;
+    compositionInterruptedOnBlurRef.current = false;
+  }, []);
+
+  const handleCompositionEnd = useCallback(() => {
+    isInputComposingRef.current = false;
+    compositionInterruptedOnBlurRef.current = false;
+    syncInputCaret();
+  }, [syncInputCaret]);
+
+  const handleInputBlur = useCallback(() => {
+    // Preserve active composing state across blur teardown so blur -> compositionend order stays safe;
+    // stale state is cleared upon refocus, non-composing input keydown, reset, or unmount.
+    if (isInputComposingRef.current) {
+      compositionInterruptedOnBlurRef.current = true;
     }
   }, []);
 
@@ -633,11 +756,37 @@ export const WorkstationPage = () => {
   const sessionState = isCompleted
     ? 'completed'
     : isPaused
-    ? 'paused'
-    : startTime
-    ? 'running'
-    : 'idle';
+      ? 'paused'
+      : startTime
+        ? 'running'
+        : 'idle';
   const isRunning = sessionState === 'running';
+
+  useEffect(() => {
+    const isSessionActive = Boolean(startTime && !isCompleted);
+    if (!isSessionActive) {
+      foxCompFinalTriggeredRef.current = false;
+      foxBurstTriggeredRef.current = false;
+      foxErrorTimestampsRef.current = [];
+      clearPracticeContextRef.current?.();
+      return;
+    }
+    setPracticeContextRef.current?.({
+      isActive: true,
+      isRunning: !isPaused,
+      isPaused: Boolean(isPaused),
+      mode: customPrompt ? 'custom' : mode,
+      difficulty: mode === 'accuracy' ? 'hard' : 'normal',
+      isCompetition: Boolean(activeCompetition),
+      isFocusChallenge: mode === 'accuracy' || Boolean(customPrompt),
+    });
+  }, [startTime, isCompleted, isPaused, mode, customPrompt, activeCompetition]);
+
+  useEffect(() => {
+    return () => {
+      clearPracticeContextRef.current?.();
+    };
+  }, []);
 
   const getActiveElapsedMs = useCallback(() => {
     const runningMs = runningSegmentStartRef.current ? Date.now() - runningSegmentStartRef.current : 0;
@@ -657,6 +806,10 @@ export const WorkstationPage = () => {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    foxErrorTimestampsRef.current = [];
+    foxBurstTriggeredRef.current = false;
+    foxCompFinalTriggeredRef.current = false;
+    clearPracticeContextRef.current?.();
 
     // 2. Clear inactivity timer reference
     if (inactivityTimerRef.current) {
@@ -732,6 +885,10 @@ export const WorkstationPage = () => {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    foxErrorTimestampsRef.current = [];
+    foxBurstTriggeredRef.current = false;
+    foxCompFinalTriggeredRef.current = false;
+    clearPracticeContextRef.current?.();
     isPausedRef.current = true;
     isAutoPausedRef.current = false;
     setIsPaused(true);
@@ -778,16 +935,28 @@ export const WorkstationPage = () => {
     !profileModalOpen &&
     !soundSystemOpen;
 
+  const handledDirectInputSyncRef = useRef(false);
+
   useUniversalTypingFocus({
     inputRef,
     isActive: isTypingActive,
     disabled: !isTypingActive,
     onKeystroke: (k) => {
+      if (handledDirectInputSyncRef.current) {
+        handledDirectInputSyncRef.current = false;
+        return;
+      }
       if (keyboardGuideOnRef.current || handGuideOnRef.current) {
         guideBridgeRef.current?.sync(currentTargetTextRef.current[typedRef.current.length] ?? null, k);
       }
     },
-    onDirectInput: (val) => handleInputChange({ target: { value: val } }),
+    onDirectInput: (val) => {
+      handledDirectInputSyncRef.current = true;
+      handleInputChange({ target: { value: val } });
+      if (!keyboardGuideOnRef.current && !handGuideOnRef.current) {
+        handledDirectInputSyncRef.current = false;
+      }
+    },
   });
 
   const setWpmGoal = useCallback((val) => {
@@ -811,7 +980,7 @@ export const WorkstationPage = () => {
       } else {
         localStorage.removeItem('keyflow_workstation_wpm_goal');
       }
-    } catch {}
+    } catch { }
   }, [startTime, isCompleted, getActiveElapsedMs]);
 
   // 10 to 500 WPM in increments of 10 + None (PHASE 5)
@@ -836,7 +1005,7 @@ export const WorkstationPage = () => {
     setCustomGenerationModeState(newMode);
     try {
       localStorage.setItem('keyflow_workstation_custom_gen_mode', newMode);
-    } catch {}
+    } catch { }
   }, []);
 
   // Ergonomic preferences (font size, anxiety-free live speed toggle)
@@ -852,7 +1021,7 @@ export const WorkstationPage = () => {
     setFontSizeState(size);
     try {
       localStorage.setItem('keyflow_workstation_fontsize', size);
-    } catch {}
+    } catch { }
   }, []);
 
   const [showLiveWpm, setShowLiveWpmState] = useState(() => {
@@ -868,7 +1037,7 @@ export const WorkstationPage = () => {
       const next = typeof val === 'function' ? val(prev) : val;
       try {
         localStorage.setItem('keyflow_workstation_show_live_wpm', String(next));
-      } catch {}
+      } catch { }
       return next;
     });
   }, []);
@@ -880,12 +1049,12 @@ export const WorkstationPage = () => {
     setTimeLimit(val);
     remainingTimeRef.current = val;
     updateHudDomRef.current?.();
-    if (user?.id) profileAPI.updatePreferences({ preferred_duration: val }).catch(() => {});
+    if (user?.id) profileAPI.updatePreferences({ preferred_duration: val }).catch(() => { });
   }, [user?.id]);
 
   const handleSetWordLimit = useCallback((val) => {
     setWordLimit(val);
-    if (user?.id) profileAPI.updatePreferences({ preferred_word_count: val }).catch(() => {});
+    if (user?.id) profileAPI.updatePreferences({ preferred_word_count: val }).catch(() => { });
   }, [user?.id]);
 
   // Keep latest session parameters & settings in refs so typing callbacks and timers stay stable across keystrokes
@@ -915,6 +1084,10 @@ export const WorkstationPage = () => {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    foxErrorTimestampsRef.current = [];
+    foxBurstTriggeredRef.current = false;
+    foxCompFinalTriggeredRef.current = false;
+    clearPracticeContextRef.current?.();
     if (inactivityTimerRef.current) {
       clearTimeout(inactivityTimerRef.current);
       inactivityTimerRef.current = null;
@@ -1016,6 +1189,8 @@ export const WorkstationPage = () => {
       snapshotCorrectedIndices: restoredCorrected,
     }));
 
+    isInputComposingRef.current = false;
+    compositionInterruptedOnBlurRef.current = false;
     if (inputRef.current) {
       inputRef.current.value = target.typed;
     }
@@ -1025,7 +1200,7 @@ export const WorkstationPage = () => {
     setFocusMode(nextFocusMode);
     try {
       localStorage.setItem('keyflow_workstation_switch_mode', String(nextFocusMode));
-    } catch {}
+    } catch { }
 
     // Reset toolbar visibility for arriving page
     isToolbarVisibleRef.current = true;
@@ -1065,6 +1240,20 @@ export const WorkstationPage = () => {
   const cachedLineHeightRef = useRef(null);
   const cachedBaseOffsetTopRef = useRef(null);
   const lastActiveOffsetTopRef = useRef(null);
+  const fontMetricSignatureRef = useRef(null);
+  const prevLayoutTupleRef = useRef(null);
+  const prevCommitSyncStateRef = useRef(null);
+  const fontSyncStatsRef = useRef({
+    invalidationCount: 0,
+    skippedNoChangeCount: 0,
+    lastReason: null,
+    lastRecalcDurationMs: 0,
+  });
+  const spanSyncDiagRef = useRef({
+    fullTrackSyncCount: 0,
+    fontProbeCount: 0,
+    windowRangeSyncCount: 0,
+  });
 
   // Determine current active text: custom passage remains source across all 4 modes (PHASE 7.55)
   const currentTargetText = useMemo(() => {
@@ -1120,18 +1309,19 @@ export const WorkstationPage = () => {
     spanRefs.current[idx] = el || null;
   }, []);
 
-  const isReducedMotionEnabled = useCallback(() => {
-    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      return true;
-    }
-    try {
-      return localStorage.getItem('keyflow_reduced_motion') === 'true';
-    } catch {
-      return false;
-    }
+  const isReducedMotionEnabled = useCallback(() => prefersReducedMotionRef.current, []);
+
+  // Keep cached reduced-motion state synchronized without per-keystroke matchMedia/localStorage reads
+  useEffect(() => {
+    return subscribeToReducedMotionPreference({
+      onChange: (next) => {
+        prefersReducedMotionRef.current = next;
+        setPrefersReducedMotion((prev) => (prev === next ? prev : next));
+      },
+    });
   }, []);
 
-  // Synchronizes live HUD text nodes directly without triggering full-page React re-renders
+  // Synchronizes live HUD text nodes directly without triggering full-page React re-renders or redundant writes
   const updateHudDom = useCallback(() => {
     const snap = sessionSnapshotRef.current;
     const tracker = sessionTrackerRef.current;
@@ -1147,26 +1337,15 @@ export const WorkstationPage = () => {
     const acc =
       totalValid > 0 ? calculateRawAccuracy(tracker.correctKeystrokes, tracker.mistakes) : 100;
 
-    if (liveWpmValueRef.current) {
-      liveWpmValueRef.current.textContent = snap.showLiveWpm ? String(grossWpm) : '—';
-    }
-    if (liveAccValueRef.current) {
-      liveAccValueRef.current.textContent = `${acc}%`;
-    }
-    if (stdRemainingTimeRef.current) {
-      stdRemainingTimeRef.current.textContent = `${remainingTimeRef.current}s`;
-    }
-    if (switchRemainingTimeRef.current) {
-      switchRemainingTimeRef.current.textContent = String(remainingTimeRef.current);
-    }
-    if (stdCharCountRef.current) {
-      stdCharCountRef.current.textContent = String(curTyped.length);
-    }
-    if (switchCharCountRef.current) {
-      switchCharCountRef.current.textContent = String(curTyped.length);
-    }
+    setHudTextIfChanged(liveWpmValueRef.current, snap.showLiveWpm ? grossWpm : '—');
+    setHudTextIfChanged(liveAccValueRef.current, `${acc}%`);
+    setHudTextIfChanged(stdRemainingTimeRef.current, `${remainingTimeRef.current}s`);
+    setHudTextIfChanged(switchRemainingTimeRef.current, remainingTimeRef.current);
+    setHudTextIfChanged(stdCharCountRef.current, curTyped.length);
+    setHudTextIfChanged(switchCharCountRef.current, curTyped.length);
     if (switchWordCountRef.current) {
-      switchWordCountRef.current.textContent = String(
+      setHudTextIfChanged(
+        switchWordCountRef.current,
         curTyped ? curTyped.trim().split(/\s+/).filter(Boolean).length : 0
       );
     }
@@ -1227,6 +1406,10 @@ export const WorkstationPage = () => {
 
   const syncFullTrackDom = useCallback(
     (animateCaret = false) => {
+      spanSyncDiagRef.current.fullTrackSyncCount += 1;
+      if (typeof window !== 'undefined') {
+        window.__KEYFLOW_WORKSTATION_SYNC_DIAG__ = { ...spanSyncDiagRef.current };
+      }
       const targetText = currentTargetTextRef.current;
       const renderedLen = renderedLengthRef.current;
       const curTyped = typedRef.current;
@@ -1238,11 +1421,11 @@ export const WorkstationPage = () => {
       const canShowCaret = !completed && renderedLen > 0 && activeIdx >= 0 && activeIdx < renderedLen;
       const caretGeom = canShowCaret
         ? measureCaretGeometry({
-            spanRefs: spans,
-            charGeomCache: charGeomCacheRef.current,
-            caretIdx: activeIdx,
-            targetText,
-          })
+          spanRefs: spans,
+          charGeomCache: charGeomCacheRef.current,
+          caretIdx: activeIdx,
+          targetText,
+        })
         : null;
 
       for (let i = 0; i < renderedLen; i++) {
@@ -1263,8 +1446,146 @@ export const WorkstationPage = () => {
     [isReducedMotionEnabled, syncViewportScrollForTop, updateHudDom]
   );
 
-  // Sync latest React state into stable refs and reconcile mounted DOM window/HUD cleanly after commit
+  const syncCaretGeometryAfterFontChange = useCallback(
+    (reason = 'fontload') => {
+      if (!viewportRef.current || !textTrackRef.current) return false;
+      const renderedLen = renderedLengthRef.current;
+      if (renderedLen <= 0) return false;
+
+      spanSyncDiagRef.current.fontProbeCount += 1;
+      if (typeof window !== 'undefined') {
+        window.__KEYFLOW_WORKSTATION_SYNC_DIAG__ = { ...spanSyncDiagRef.current };
+      }
+      const nextSignature = probeTypingTrackFontMetrics({
+        viewportEl: viewportRef.current,
+        spanRefs: spanRefs.current,
+        renderedLength: renderedLen,
+      });
+      if (!nextSignature) return false;
+
+      const publishFontDiag = () => {
+        if (typeof window !== 'undefined') {
+          window.__KEYFLOW_WORKSTATION_FONT_DIAG__ = { ...fontSyncStatsRef.current };
+        }
+      };
+
+      if (
+        fontMetricSignatureRef.current !== null &&
+        fontMetricSignatureRef.current === nextSignature
+      ) {
+        fontSyncStatsRef.current.skippedNoChangeCount += 1;
+        fontSyncStatsRef.current.lastReason = `${reason}:unchanged`;
+        publishFontDiag();
+        return false;
+      }
+
+      const t0 =
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+
+      charGeomCacheRef.current = {};
+      cachedLineHeightRef.current = null;
+      cachedBaseOffsetTopRef.current = null;
+      lastActiveOffsetTopRef.current = null;
+      cachedPacingSpansRef.current = null;
+      fontMetricSignatureRef.current = nextSignature;
+
+      const snap = sessionSnapshotRef.current;
+      const targetText = currentTargetTextRef.current;
+      const curTyped = typedRef.current;
+
+      if (!snap.isCompleted && targetText.length > 0) {
+        const activeIdx = getActiveSpanIndex(curTyped.length, targetText.length);
+        const canShowCaret = activeIdx >= 0 && activeIdx < renderedLen;
+        const caretGeom = canShowCaret
+          ? measureCaretGeometry({
+            spanRefs: spanRefs.current,
+            charGeomCache: charGeomCacheRef.current,
+            caretIdx: activeIdx,
+            targetText,
+          })
+          : null;
+
+        activeCharSpanRef.current = activeIdx >= 0 ? spanRefs.current[activeIdx] || null : null;
+        positionCaretOverlay(
+          caretRef.current,
+          caretGeom,
+          'underline',
+          canShowCaret,
+          false
+        );
+        syncViewportScrollForTop(
+          caretGeom ? caretGeom.spanTop : null,
+          curTyped.length,
+          isReducedMotionEnabled()
+        );
+
+        if (snap.wpmGoal && !startTimeRef.current && pacingLineRef.current) {
+          const firstSpan = spanRefs.current[0];
+          if (firstSpan && firstSpan.isConnected !== false) {
+            pacingLineRef.current.style.display = 'block';
+            pacingLineRef.current.style.transform = `translate3d(${firstSpan.offsetLeft}px, ${firstSpan.offsetTop}px, 0)`;
+            pacingLineRef.current.style.height = `${firstSpan.offsetHeight || 38}px`;
+          }
+        }
+      }
+
+      const t1 =
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      fontSyncStatsRef.current.invalidationCount += 1;
+      fontSyncStatsRef.current.lastReason = reason;
+      fontSyncStatsRef.current.lastRecalcDurationMs = Number(Math.max(0, t1 - t0).toFixed(3));
+      publishFontDiag();
+      return true;
+    },
+    [isReducedMotionEnabled, syncViewportScrollForTop]
+  );
+
+  // Sync latest React state into stable refs and reconcile mounted DOM only when invalidated
   useLayoutEffect(() => {
+    const prevLayout = prevLayoutTupleRef.current;
+    const layoutInvalidated =
+      !prevLayout ||
+      prevLayout.fontSize !== fontSize ||
+      prevLayout.currentTargetText !== currentTargetText ||
+      prevLayout.focusMode !== focusMode;
+    if (layoutInvalidated) {
+      prevLayoutTupleRef.current = { fontSize, currentTargetText, focusMode };
+      charGeomCacheRef.current = {};
+      cachedLineHeightRef.current = null;
+      cachedBaseOffsetTopRef.current = null;
+      lastActiveOffsetTopRef.current = null;
+      cachedPacingSpansRef.current = null;
+      pendingKeystrokeRef.current = null;
+      fontMetricSignatureRef.current = null;
+    }
+
+    const prevCommit = prevCommitSyncStateRef.current;
+    const versionChanged = !prevCommit || prevCommit.version !== trackRenderState.version;
+    const completedChanged = !prevCommit || prevCommit.isCompleted !== isCompleted;
+    const prevRenderedLength = prevCommit ? prevCommit.renderedLength : 0;
+    const hudSettingChanged =
+      !prevCommit ||
+      prevCommit.mode !== mode ||
+      prevCommit.timeLimit !== timeLimit ||
+      prevCommit.wordLimit !== wordLimit ||
+      prevCommit.showLiveWpm !== showLiveWpm ||
+      prevCommit.isPaused !== isPaused;
+
+    prevCommitSyncStateRef.current = {
+      version: trackRenderState.version,
+      isCompleted,
+      renderedLength: renderedTargetTextLength,
+      mode,
+      timeLimit,
+      wordLimit,
+      showLiveWpm,
+      isPaused,
+    };
+
     updateHudDomRef.current = updateHudDom;
     focusModeRef.current = focusMode;
     keyboardGuideOnRef.current = keyboardGuideOn;
@@ -1300,14 +1621,104 @@ export const WorkstationPage = () => {
       spanRefs.current.length = renderedTargetTextLength;
     }
 
+    // Read clean font metric baseline before span DOM writes when layout invalidated
+    if (
+      viewportRef.current &&
+      renderedTargetTextLength > 0 &&
+      (layoutInvalidated || fontMetricSignatureRef.current === null)
+    ) {
+      spanSyncDiagRef.current.fontProbeCount += 1;
+      fontMetricSignatureRef.current = probeTypingTrackFontMetrics({
+        viewportEl: viewportRef.current,
+        spanRefs: spanRefs.current,
+        renderedLength: renderedTargetTextLength,
+      });
+      if (typeof window !== 'undefined') {
+        window.__KEYFLOW_WORKSTATION_FONT_DIAG__ = { ...fontSyncStatsRef.current };
+        window.__KEYFLOW_WORKSTATION_SYNC_DIAG__ = { ...spanSyncDiagRef.current };
+      }
+    }
+
     if (!isCompleted) {
-      syncFullTrackDom(false);
-    } else {
+      if (layoutInvalidated || versionChanged || completedChanged) {
+        syncFullTrackDom(false);
+      } else if (
+        renderedTargetTextLength > prevRenderedLength &&
+        typedRef.current.length >= prevRenderedLength
+      ) {
+        const curTyped = typedRef.current;
+        const activeIdx = getActiveSpanIndex(curTyped.length, currentTargetText.length);
+        const canShowCaret =
+          curTyped.length < currentTargetText.length &&
+          activeIdx >= 0 &&
+          activeIdx < renderedTargetTextLength;
+        // Strict Read-Before-Write: measure newly mounted active span before syncing range
+        const caretGeom = canShowCaret
+          ? measureCaretGeometry({
+            spanRefs: spanRefs.current,
+            charGeomCache: charGeomCacheRef.current,
+            caretIdx: activeIdx,
+            targetText: currentTargetText,
+          })
+          : null;
+
+        spanSyncDiagRef.current.windowRangeSyncCount += 1;
+        syncCharacterSpanRange({
+          spanRefs: spanRefs.current,
+          prevLen: prevRenderedLength,
+          nextTyped: curTyped,
+          targetText: currentTargetText,
+          renderedLen: renderedTargetTextLength,
+          isCompleted: false,
+          correctedIndices: sessionTrackerRef.current.correctedIndices,
+        });
+        activeCharSpanRef.current = canShowCaret ? spanRefs.current[activeIdx] || null : null;
+        positionCaretOverlay(
+          caretRef.current,
+          caretGeom,
+          'underline',
+          canShowCaret,
+          false
+        );
+        syncViewportScrollForTop(
+          caretGeom ? caretGeom.spanTop : null,
+          curTyped.length,
+          isReducedMotionEnabled()
+        );
+        if (hudSettingChanged) {
+          updateHudDom();
+        }
+        if (typeof window !== 'undefined') {
+          window.__KEYFLOW_WORKSTATION_SYNC_DIAG__ = { ...spanSyncDiagRef.current };
+        }
+      } else if (hudSettingChanged) {
+        updateHudDom();
+      }
+    } else if (completedChanged) {
+      const completedIdx = typedRef.current.length;
+      if (completedIdx >= 0 && completedIdx < renderedTargetTextLength && spanRefs.current[completedIdx]) {
+        syncCharacterSpanElement(
+          spanRefs.current[completedIdx],
+          completedIdx,
+          typedRef.current,
+          currentTargetText,
+          true,
+          sessionTrackerRef.current.correctedIndices,
+          false
+        );
+      }
       positionCaretOverlay(caretRef.current, null, 'underline', false, false);
+      updateHudDom();
+    } else if (hudSettingChanged) {
+      updateHudDom();
     }
 
     if (keyboardGuideOn || handGuideOn) {
-      guideBridgeRef.current?.sync(currentTargetText[typedRef.current.length] ?? null, null);
+      if (isCompleted) {
+        guideBridgeRef.current?.sync(currentTargetText[typedRef.current.length] ?? null, null);
+      } else {
+        guideBridgeRef.current?.sync(currentTargetText[typedRef.current.length] ?? null);
+      }
     }
   }, [
     mode,
@@ -1338,6 +1749,8 @@ export const WorkstationPage = () => {
     scrollOffsetPx,
     trackRenderState,
     syncFullTrackDom,
+    syncViewportScrollForTop,
+    isReducedMotionEnabled,
     updateHudDom,
   ]);
 
@@ -1361,6 +1774,15 @@ export const WorkstationPage = () => {
       lastActiveOffsetTopRef.current = null;
       cachedPacingSpansRef.current = null;
       syncFullTrackDom(false);
+      spanSyncDiagRef.current.fontProbeCount += 1;
+      fontMetricSignatureRef.current = probeTypingTrackFontMetrics({
+        viewportEl: viewportRef.current,
+        spanRefs: spanRefs.current,
+        renderedLength: renderedLengthRef.current,
+      });
+      if (typeof window !== 'undefined') {
+        window.__KEYFLOW_WORKSTATION_SYNC_DIAG__ = { ...spanSyncDiagRef.current };
+      }
     };
 
     let resizeObserver = null;
@@ -1374,6 +1796,14 @@ export const WorkstationPage = () => {
       window.removeEventListener('resize', handleResize);
     };
   }, [syncFullTrackDom]);
+
+  // Re-synchronize caret geometry cleanly if web fonts finish loading or swap after mount
+  useEffect(() => {
+    return subscribeToFontLayoutChanges({
+      fontSet: typeof document !== 'undefined' ? document.fonts : null,
+      onFontsUpdated: syncCaretGeometryAfterFontChange,
+    });
+  }, [syncCaretGeometryAfterFontChange]);
 
   // ── Real WPM Pacing Guide Line Animation (PHASE 6 & PHASE 4 Mathematical Pacing) ──
   useEffect(() => {
@@ -1477,6 +1907,8 @@ export const WorkstationPage = () => {
       // Prevent duplicate finalization
       if (sessionTrackerRef.current.isCompleted) return;
       sessionTrackerRef.current.isCompleted = true;
+      isInputComposingRef.current = false;
+      compositionInterruptedOnBlurRef.current = false;
 
       setIsCompleted(true);
       setIsPaused(false);
@@ -1580,7 +2012,7 @@ export const WorkstationPage = () => {
             localStorage.setItem(`keyflow_last_session_result_u_${currentUser.id}`, JSON.stringify(results));
           }
         }
-      } catch {}
+      } catch { }
 
       setSessionResults(results);
 
@@ -1688,6 +2120,17 @@ export const WorkstationPage = () => {
         fingerStats: finalFingerStats,
       });
 
+      foxAccumulatedActiveMsRef.current += finalElapsedMs;
+      notifySessionCompletedRef.current?.({
+        wpm: netWpm,
+        accuracy: rawAccuracy,
+        durationSeconds: testDurationSec,
+        totalChars: totalValidEntries,
+        passed: rawAccuracy >= 70 && finalTyped.length > 0,
+        firstPublicMilestone: Boolean(snap.activeCompetition),
+        firstPublicEventId: snap.activeCompetition ? `first_comp_${currentUser?.id || 'guest'}` : null,
+      });
+
       // Async backend sync via practiceAPI with idempotency key
       practiceAPI
         .recordSession({
@@ -1709,7 +2152,7 @@ export const WorkstationPage = () => {
           },
           finger_stats: finalFingerStats,
         })
-        .catch(() => {});
+        .catch(() => { });
 
       // If active competition, submit genuine result to competition lobby & automatically navigate to results page
       const {
@@ -1802,7 +2245,10 @@ export const WorkstationPage = () => {
         }
       }
     }
-    syncInputCaret();
+    const isEventComposing = Boolean(e?.isComposing || e?.nativeEvent?.isComposing);
+    if (!isEventComposing && !isInputComposingRef.current) {
+      syncInputCaret();
+    }
 
     // Auto-hide toolbar while actively typing (Strictly Scoped to Page B / focusMode)
     if (focusMode && isToolbarVisibleRef.current) {
@@ -1839,11 +2285,11 @@ export const WorkstationPage = () => {
     // STRICT READ-BEFORE-WRITE: measure next active span coordinates before mutating classes
     const caretGeom = !willComplete && nextCaretIdx >= 0 && nextCaretIdx < renderedLengthRef.current
       ? measureCaretGeometry({
-          spanRefs: spanRefs.current,
-          charGeomCache: charGeomCacheRef.current,
-          caretIdx: nextCaretIdx,
-          targetText: currentTargetText,
-        })
+        spanRefs: spanRefs.current,
+        charGeomCache: charGeomCacheRef.current,
+        caretIdx: nextCaretIdx,
+        targetText: currentTargetText,
+      })
       : null;
 
     if (val.length > currentTyped.length) {
@@ -1907,6 +2353,16 @@ export const WorkstationPage = () => {
             timestamp: Date.now(),
           };
           sessionTrackerRef.current.errorHistory.push(errItem);
+          const errNow = errItem.timestamp;
+          const recentErrs = foxErrorTimestampsRef.current;
+          recentErrs.push(errNow);
+          while (recentErrs.length > 0 && errNow - recentErrs[0] > 15000) {
+            recentErrs.shift();
+          }
+          if (!foxBurstTriggeredRef.current && recentErrs.length >= 5) {
+            foxBurstTriggeredRef.current = true;
+            setPracticeContextRef.current?.({ recentErrorBurstCount: recentErrs.length });
+          }
         } else {
           cEntry.correct += 1;
           sessionTrackerRef.current.correctKeystrokes += 1;
@@ -1985,10 +2441,134 @@ export const WorkstationPage = () => {
     }
   };
 
+  useLayoutEffect(() => {
+    handleInputChangeRef.current = handleInputChange;
+    handleResumeRef.current = handleResume;
+    prefersReducedMotionRef.current = prefersReducedMotion;
+  });
+
+  const handleSyntheticInputChange = useCallback((e) => {
+    handleInputChangeRef.current?.(e);
+  }, []);
+
+  const handlePreventPaste = useCallback((e) => {
+    e.preventDefault();
+  }, []);
+
+  const handleTypingInputKeyDown = useCallback((e) => {
+    if (sessionSnapshotRef.current.isCompleted) return;
+    if (
+      compositionInterruptedOnBlurRef.current &&
+      !(e.isComposing || e.nativeEvent?.isComposing) &&
+      e.key !== 'Process' &&
+      e.keyCode !== 229
+    ) {
+      isInputComposingRef.current = false;
+      compositionInterruptedOnBlurRef.current = false;
+    }
+    if (e.key === 'Escape') return;
+    if (focusMode && isToolbarVisibleRef.current && !['Escape'].includes(e.key)) {
+      isToolbarVisibleRef.current = false;
+      setIsToolbarVisible(false);
+    }
+    if (isPausedRef.current) {
+      if (isValidTypingKey(e)) {
+        if (e.key === 'Backspace') {
+          pendingKeystrokeRef.current = { key: 'Backspace', code: e.code, id: performance.now() };
+        } else if (e.key.length === 1) {
+          pendingKeystrokeRef.current = { key: e.key, code: e.code, id: performance.now() };
+        }
+        handleResumeRef.current?.();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const typed = typedRef.current;
+          handleInputChangeRef.current?.({ target: { value: typed + '\n' } });
+          return;
+        }
+        if (e.key === 'Tab') {
+          const typed = typedRef.current;
+          if (currentTargetTextRef.current[typed.length] === '\t') {
+            e.preventDefault();
+            handleInputChangeRef.current?.({ target: { value: typed + '\t' } });
+          }
+          return;
+        }
+        // Allow printable keys, space, and backspace to flow natively into <input>
+        return;
+      }
+      if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) {
+        e.preventDefault();
+      }
+      return;
+    }
+    if (e.key === 'Tab') {
+      const typed = typedRef.current;
+      if (currentTargetTextRef.current[typed.length] === '\t') {
+        e.preventDefault();
+        handleInputChangeRef.current?.({ target: { value: typed + '\t' } });
+      }
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const typed = typedRef.current;
+      handleInputChangeRef.current?.({ target: { value: typed + '\n' } });
+      return;
+    }
+    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Escape'].includes(e.key)) {
+      return;
+    }
+    pendingKeystrokeRef.current = { key: e.key, code: e.code, id: performance.now() };
+  }, [focusMode]);
+
+  const hasResultsScreen = Boolean(isCompleted && sessionResults);
+
+  // Intercept native input at target phase to bypass React's bubble ChangeEventPlugin state restoration mutations
+  useEffect(() => {
+    const inputEl = inputRef.current;
+    if (!inputEl) return undefined;
+
+    const handleNativeInput = (event) => {
+      event.stopPropagation();
+      handleInputChangeRef.current?.(event);
+    };
+    const handleNativeChange = (event) => {
+      event.stopPropagation();
+    };
+    const handleNativeFocus = () => {
+      if (compositionInterruptedOnBlurRef.current) {
+        isInputComposingRef.current = false;
+        compositionInterruptedOnBlurRef.current = false;
+      }
+    };
+    const handleNativeBlur = () => {
+      if (isInputComposingRef.current) {
+        compositionInterruptedOnBlurRef.current = true;
+      }
+    };
+
+    inputEl.addEventListener('input', handleNativeInput);
+    inputEl.addEventListener('change', handleNativeChange);
+    inputEl.addEventListener('focus', handleNativeFocus);
+    inputEl.addEventListener('focusin', handleNativeFocus);
+    inputEl.addEventListener('blur', handleNativeBlur);
+    return () => {
+      isInputComposingRef.current = false;
+      compositionInterruptedOnBlurRef.current = false;
+      inputEl.removeEventListener('input', handleNativeInput);
+      inputEl.removeEventListener('change', handleNativeChange);
+      inputEl.removeEventListener('focus', handleNativeFocus);
+      inputEl.removeEventListener('focusin', handleNativeFocus);
+      inputEl.removeEventListener('blur', handleNativeBlur);
+    };
+  }, [hasResultsScreen, isCompleted]);
+
   // Reset test (reads transient refs so callback stays stable for WorkstationToolbar memoization)
   const handleReset = useCallback(() => {
     const snap = sessionSnapshotRef.current;
     const currentUser = userRef.current;
+    isInputComposingRef.current = false;
+    compositionInterruptedOnBlurRef.current = false;
     try {
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem('keyflow_last_session_result');
@@ -1996,7 +2576,7 @@ export const WorkstationPage = () => {
           localStorage.removeItem(`keyflow_last_session_result_u_${currentUser.id}`);
         }
       }
-    } catch {}
+    } catch { }
 
     if (inactivityTimerRef.current) {
       clearTimeout(inactivityTimerRef.current);
@@ -2047,6 +2627,10 @@ export const WorkstationPage = () => {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    foxErrorTimestampsRef.current = [];
+    foxBurstTriggeredRef.current = false;
+    foxCompFinalTriggeredRef.current = false;
+    clearPracticeContextRef.current?.();
     charGeomCacheRef.current = {};
     cachedLineHeightRef.current = null;
     cachedBaseOffsetTopRef.current = null;
@@ -2265,7 +2849,7 @@ export const WorkstationPage = () => {
     setMode(newMode);
     handleReset();
     if (user?.id) {
-      profileAPI.updatePreferences({ preferred_mode: newMode }).catch(() => {});
+      profileAPI.updatePreferences({ preferred_mode: newMode }).catch(() => { });
     }
   }, [handleReset, user?.id]);
 
@@ -2300,11 +2884,38 @@ export const WorkstationPage = () => {
           if (elapsed !== prevElapsed || rem !== prevRem) {
             updateHudDomRef.current?.();
           }
+          if (activeCompetitionRef.current && rem > 0 && rem <= 10 && !foxCompFinalTriggeredRef.current) {
+            foxCompFinalTriggeredRef.current = true;
+            setPracticeContextRef.current?.({
+              isCompetition: true,
+              remainingSeconds: rem,
+            });
+          } else if (foxCompFinalTriggeredRef.current && rem > 10) {
+            foxCompFinalTriggeredRef.current = false;
+            setPracticeContextRef.current?.({ remainingSeconds: null });
+          }
           if (rem <= 0) {
             handleCompleteSessionRef.current(timeLimit, sessionTrackerRef.current);
           }
         } else if (elapsed !== prevElapsed) {
           updateHudDomRef.current?.();
+        }
+
+        if (!foxBreakTriggeredRef.current) {
+          const cumulativeMs = foxAccumulatedActiveMsRef.current + getActiveElapsedMs();
+          if (cumulativeMs >= 45 * 60 * 1000) {
+            foxBreakTriggeredRef.current = true;
+            setPracticeContextRef.current?.({ continuousPracticeMs: cumulativeMs });
+          }
+        }
+
+        if (foxBurstTriggeredRef.current) {
+          const lastErrTs = foxErrorTimestampsRef.current[foxErrorTimestampsRef.current.length - 1] || 0;
+          if (Date.now() - lastErrTs > 15000) {
+            foxBurstTriggeredRef.current = false;
+            foxErrorTimestampsRef.current = [];
+            setPracticeContextRef.current?.({ recentErrorBurstCount: 0 });
+          }
         }
       }, 250);
     }
@@ -2480,11 +3091,10 @@ export const WorkstationPage = () => {
         {!(isCompleted && sessionResults) && (
           <div className={`w-full flex justify-center items-center ${focusMode ? 'h-[76px] min-h-[76px]' : ''} relative z-20 shrink-0`}>
             <div
-              className={`w-full transition-opacity duration-200 ease-out ${
-                focusMode
-                  ? (isToolbarVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none')
-                  : 'opacity-100 pointer-events-auto'
-              }`}
+              className={`w-full transition-opacity duration-200 ease-out ${focusMode
+                ? (isToolbarVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none')
+                : 'opacity-100 pointer-events-auto'
+                }`}
               style={{ willChange: 'opacity' }}
               data-testid="workstation-toolbar-wrapper"
             >
@@ -2692,6 +3302,7 @@ export const WorkstationPage = () => {
                   </div>
 
                   <div className="flex items-center gap-4">
+                    <FoxMascot expression={mascotState} size="xs" className="shrink-0" />
                     {isPaused && (
                       <div
                         className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-500 font-mono text-[11px] font-bold tracking-wider uppercase animate-pulse shrink-0"
@@ -2705,39 +3316,38 @@ export const WorkstationPage = () => {
                     {mode === 'timed' ? (
                       <div className="flex items-center gap-1.5">
                         <Clock className="w-4 h-4 text-[var(--accent)]" />
-                      <span ref={stdRemainingTimeRef} data-no-transition="true" className="text-base font-bold text-[var(--accent)] font-mono" />
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1">
-                      <span ref={stdCharCountRef} data-no-transition="true" />
-                      <span>/</span>
-                      <span>{currentTargetText.length} chars</span>
-                    </div>
-                  )}
+                        <span ref={stdRemainingTimeRef} data-no-transition="true" className="text-base font-bold text-[var(--accent)] font-mono" />
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <span ref={stdCharCountRef} data-no-transition="true" />
+                        <span>/</span>
+                        <span>{currentTargetText.length} chars</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {/* Controlled 4-Line Typing Viewport (PHASE 7) — Smooth Line-by-Line Progression (PHASE 4) */}
-            <div
-              onClick={() => {
-                if (isPaused) {
-                  handleResume();
-                } else {
-                  focusInputAndSyncCaret();
-                }
-              }}
-              data-typing-surface="true"
-              className={
-                focusMode
-                  ? "w-[calc(100vw-2rem)] sm:w-[calc(100vw-3rem)] lg:w-[calc(100vw-3in)] max-w-[calc(100vw-3in)] mx-auto flex flex-col justify-center items-start py-2 sm:py-3 cursor-text relative select-none border-0 bg-transparent shadow-none"
-                  : `p-4 sm:p-6 rounded-2xl border min-h-[160px] max-h-[180px] sm:min-h-[190px] sm:max-h-[225px] flex flex-col justify-center cursor-text relative select-none ${
-                      isCompleted ? 'opacity-85 border-[var(--border)]' : 'border-[var(--accent)] shadow-sm'
+              {/* Controlled 4-Line Typing Viewport (PHASE 7) — Smooth Line-by-Line Progression (PHASE 4) */}
+              <div
+                onClick={() => {
+                  if (isPaused) {
+                    handleResume();
+                  } else {
+                    focusInputAndSyncCaret();
+                  }
+                }}
+                data-typing-surface="true"
+                className={
+                  focusMode
+                    ? "w-[calc(100vw-2rem)] sm:w-[calc(100vw-3rem)] lg:w-[calc(100vw-3in)] max-w-[calc(100vw-3in)] mx-auto flex flex-col justify-center items-start py-2 sm:py-3 cursor-text relative select-none border-0 bg-transparent shadow-none"
+                    : `p-4 sm:p-6 rounded-2xl border min-h-[160px] max-h-[180px] sm:min-h-[190px] sm:max-h-[225px] flex flex-col justify-center cursor-text relative select-none ${isCompleted ? 'opacity-85 border-[var(--border)]' : 'border-[var(--accent)] shadow-sm'
                     }`
-              }
-              style={focusMode ? undefined : { background: 'var(--bg-surface)' }}
-              data-testid={focusMode ? "workstation-switch-mode-text-container" : "workstation-standard-text-container"}
-            >
+                }
+                style={focusMode ? undefined : { background: 'var(--bg-surface)' }}
+                data-testid={focusMode ? "workstation-switch-mode-text-container" : "workstation-standard-text-container"}
+              >
                 {/* Non-intrusive PAUSED badge overlay */}
                 {isPaused && (
                   <div
@@ -2758,42 +3368,41 @@ export const WorkstationPage = () => {
                 <div
                   ref={viewportRef}
                   data-typing-viewport="true"
-                  className={`overflow-hidden relative leading-relaxed font-mono whitespace-pre-wrap break-words w-full text-left ${
-                    focusMode
-                      ? fontSize === 'large'
-                        ? 'text-xl sm:text-3xl leading-[2.3]'
-                        : fontSize === 'compact'
+                  className={`overflow-hidden relative leading-relaxed font-mono whitespace-pre-wrap break-words w-full text-left ${focusMode
+                    ? fontSize === 'large'
+                      ? 'text-xl sm:text-3xl leading-[2.3]'
+                      : fontSize === 'compact'
                         ? 'text-base sm:text-xl leading-[2.0]'
                         : 'text-xl sm:text-2xl md:text-[26px] leading-[2.2] tracking-wide'
-                      : fontSize === 'large'
+                    : fontSize === 'large'
                       ? 'text-lg sm:text-3xl leading-relaxed'
                       : fontSize === 'compact'
-                      ? 'text-sm sm:text-lg leading-relaxed'
-                      : 'text-base sm:text-2xl leading-relaxed'
-                  }`}
+                        ? 'text-sm sm:text-lg leading-relaxed'
+                        : 'text-base sm:text-2xl leading-relaxed'
+                    }`}
                   style={
                     focusMode
                       ? {
-                          height:
-                            fontSize === 'large'
-                              ? 'calc(3 * 2.3em)'
-                              : fontSize === 'compact'
+                        height:
+                          fontSize === 'large'
+                            ? 'calc(3 * 2.3em)'
+                            : fontSize === 'compact'
                               ? 'calc(3 * 2.0em)'
                               : 'calc(3 * 2.2em)',
-                          maxHeight:
-                            fontSize === 'large'
-                              ? 'calc(3 * 2.3em)'
-                              : fontSize === 'compact'
+                        maxHeight:
+                          fontSize === 'large'
+                            ? 'calc(3 * 2.3em)'
+                            : fontSize === 'compact'
                               ? 'calc(3 * 2.0em)'
                               : 'calc(3 * 2.2em)',
-                          scrollBehavior: 'smooth',
-                          letterSpacing: '0.02em',
-                        }
+                        scrollBehavior: 'smooth',
+                        letterSpacing: '0.02em',
+                      }
                       : {
-                          height: 'calc(4 * 1.625em)',
-                          maxHeight: 'calc(4 * 1.625em)',
-                          scrollBehavior: 'smooth',
-                        }
+                        height: 'calc(4 * 1.625em)',
+                        maxHeight: 'calc(4 * 1.625em)',
+                        scrollBehavior: 'smooth',
+                      }
                   }
                 >
                   {/* Moving Text Layer with GPU-accelerated translation */}
@@ -2803,17 +3412,9 @@ export const WorkstationPage = () => {
                     className="relative will-change-transform"
                     style={{
                       transform: `translate3d(0, -${scrollOffsetPx}px, 0)`,
-                      transition:
-                        (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ||
-                        (() => {
-                          try {
-                            return localStorage.getItem('keyflow_reduced_motion') === 'true';
-                          } catch {
-                            return false;
-                          }
-                        })()
-                          ? 'none'
-                          : 'transform 200ms cubic-bezier(0.2, 0, 0, 1)',
+                      transition: prefersReducedMotion
+                        ? 'none'
+                        : 'transform 200ms cubic-bezier(0.2, 0, 0, 1)',
                     }}
                   >
                     <WorkstationTextTrack
@@ -2830,81 +3431,16 @@ export const WorkstationPage = () => {
                     />
                   </div>
 
-                  <input
-                    ref={inputRef}
-                    data-testid="workstation-typing-input"
-                    type="text"
-                    defaultValue=""
-                    onChange={handleInputChange}
-                    onClick={syncInputCaret}
-                    onSelect={syncInputCaret}
-                    onFocus={syncInputCaret}
-                    onKeyUp={syncInputCaret}
-                    onKeyDown={(e) => {
-                      if (isCompleted) return;
-                      if (e.key === 'Escape') return;
-                      if (focusMode && isToolbarVisibleRef.current && !['Escape'].includes(e.key)) {
-                        isToolbarVisibleRef.current = false;
-                        setIsToolbarVisible(false);
-                      }
-                      if (isPausedRef.current) {
-                        if (isValidTypingKey(e)) {
-                          if (e.key === 'Backspace') {
-                            pendingKeystrokeRef.current = { key: 'Backspace', code: e.code, id: performance.now() };
-                          } else if (e.key.length === 1) {
-                            pendingKeystrokeRef.current = { key: e.key, code: e.code, id: performance.now() };
-                          }
-                          handleResume();
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            const typed = typedRef.current;
-                            handleInputChange({ target: { value: typed + '\n' } });
-                            return;
-                          }
-                          if (e.key === 'Tab') {
-                            const typed = typedRef.current;
-                            if (currentTargetTextRef.current[typed.length] === '\t') {
-                              e.preventDefault();
-                              handleInputChange({ target: { value: typed + '\t' } });
-                            }
-                            return;
-                          }
-                          // Allow printable keys, space, and backspace to flow natively into <input>
-                          return;
-                        }
-                        if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) {
-                          e.preventDefault();
-                        }
-                        return;
-                      }
-                      if (e.key === 'Tab') {
-                        const typed = typedRef.current;
-                        if (currentTargetTextRef.current[typed.length] === '\t') {
-                          e.preventDefault();
-                          handleInputChange({ target: { value: typed + '\t' } });
-                        }
-                        return;
-                      }
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        const typed = typedRef.current;
-                        handleInputChange({ target: { value: typed + '\n' } });
-                        return;
-                      }
-                      if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Escape'].includes(e.key)) {
-                        return;
-                      }
-                      pendingKeystrokeRef.current = { key: e.key, code: e.code, id: performance.now() };
-                    }}
-                    disabled={isCompleted}
-                    onPaste={(e) => e.preventDefault()}
-                    className="absolute inset-0 opacity-0 cursor-default pointer-events-auto z-10"
-                    autoFocus
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                    aria-label="Type the passage text here"
+                  <WorkstationTypingInput
+                    inputRef={inputRef}
+                    isCompleted={isCompleted}
+                    onChange={handleSyntheticInputChange}
+                    syncInputCaret={syncInputCaret}
+                    onBlur={handleInputBlur}
+                    onCompositionStart={handleCompositionStart}
+                    onCompositionEnd={handleCompositionEnd}
+                    onKeyDown={handleTypingInputKeyDown}
+                    onPaste={handlePreventPaste}
                   />
                 </div>
               </div>
@@ -2935,6 +3471,7 @@ export const WorkstationPage = () => {
                     initialTargetChar={null}
                     isVisible={keyboardGuideOn}
                     handGuideVisible={handGuideOn}
+                    reducedMotion={prefersReducedMotion}
                   />
                 </div>
               )}

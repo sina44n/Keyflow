@@ -12,10 +12,11 @@
  * 8. My Rank Card / Guest Sign-in CTA
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { leaderboardAPI } from '../utils/api';
+import { fetchLeaderboardWithCache } from '../utils/leaderboardClient';
+import { getHttpStatus } from '../utils/publicApiCache';
 import { LeaderboardOverview } from '../components/leaderboard/LeaderboardOverview';
 import { LeaderboardFilters } from '../components/leaderboard/LeaderboardFilters';
 import { LeaderboardPodium } from '../components/leaderboard/LeaderboardPodium';
@@ -24,10 +25,13 @@ import { LeaderboardTable } from '../components/leaderboard/LeaderboardTable';
 import { LeaderboardCompetitions } from '../components/leaderboard/LeaderboardCompetitions';
 import { MyRankCard } from '../components/leaderboard/MyRankCard';
 import { StickmanLoader } from '../components/common/StickmanLoader';
+import { useFoxMascot } from '../context/FoxMascotReactContext';
+import { FoxMascot } from '../components/common/FoxMascot';
 import { Zap, AlertCircle, RefreshCw } from 'lucide-react';
 
 export const LeaderboardPage = () => {
   const { user, isAuthenticated } = useAuth();
+  const { mascotState, triggerFoxEvent } = useFoxMascot();
 
   const [searchParams] = useSearchParams();
   const sessionIdParam = searchParams.get('session_id') || searchParams.get('sessionId') || '';
@@ -39,32 +43,85 @@ export const LeaderboardPage = () => {
   const [leaderboardData, setLeaderboardData] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const activeFetchKeyRef = useRef('');
+  const authScope = isAuthenticated ? `user:${user?.id || 'auth'}` : 'anon';
 
-  // Fetch leaderboard data from DRF API with exact duration filtering
-  const fetchLeaderboard = useCallback(async () => {
+  // Fetch leaderboard data from DRF API with filter+auth cache, deduplication, and 429 backoff
+  const fetchLeaderboard = useCallback(async (triggerArg) => {
+    const forceRefresh =
+      triggerArg === true ||
+      Boolean(triggerArg && typeof triggerArg === 'object' && ('nativeEvent' in triggerArg || 'target' in triggerArg));
+
+    const params = {
+      scope,
+      period: scope === 'weekly' ? 'weekly' : period,
+      category,
+      duration,
+      session_id: sessionIdParam || undefined,
+      limit: 10,
+    };
+    const requestSignature = JSON.stringify([
+      authScope,
+      params.scope,
+      params.period,
+      params.category,
+      params.duration,
+      params.session_id || '',
+      params.limit,
+    ]);
+    activeFetchKeyRef.current = requestSignature;
+
     setIsLoading(true);
     setError(null);
     try {
-      const response = await leaderboardAPI.getLeaderboard({
-        scope,
-        period: scope === 'weekly' ? 'weekly' : period,
-        category,
-        duration,
-        session_id: sessionIdParam || undefined,
-        limit: 10,
+      const result = await fetchLeaderboardWithCache({
+        params,
+        authScope,
+        forceRefresh,
       });
-      setLeaderboardData(response.data);
+
+      if (activeFetchKeyRef.current !== requestSignature) return;
+
+      if (result.status === 'backoff') {
+        if (result.data) {
+          setLeaderboardData(result.data);
+        }
+        setError(`Rate limit active. Please wait ${result.retryAfterSeconds}s before retrying.`);
+        return;
+      }
+
+      if (result.data) {
+        setLeaderboardData(result.data);
+      }
     } catch (err) {
-      console.error('Failed to load leaderboard telemetry:', err);
-      setError('Unable to connect to live telemetry network. Please retry.');
+      if (activeFetchKeyRef.current !== requestSignature) return;
+      if (getHttpStatus(err) === 429) {
+        const secs = err.retryAfterSeconds || 60;
+        setError(`Rate limit reached. Please wait ${secs}s before retrying.`);
+      } else {
+        console.error('Failed to load leaderboard telemetry:', err);
+        setError('Unable to connect to live telemetry network. Please retry.');
+      }
     } finally {
-      setIsLoading(false);
+      if (activeFetchKeyRef.current === requestSignature) {
+        setIsLoading(false);
+      }
     }
-  }, [scope, period, category, duration, sessionIdParam]);
+  }, [scope, period, category, duration, sessionIdParam, authScope]);
 
   useEffect(() => {
     fetchLeaderboard();
   }, [fetchLeaderboard]);
+
+  // First public leaderboard debut trigger (N06 Shy — deduplicated once per user)
+  useEffect(() => {
+    if (isAuthenticated && user?.id && leaderboardData?.my_rank?.rank > 0) {
+      triggerFoxEvent({
+        firstPublicMilestone: true,
+        firstPublicEventId: `first_leaderboard_${user.id}`,
+      });
+    }
+  }, [isAuthenticated, user?.id, leaderboardData?.my_rank?.rank, triggerFoxEvent]);
 
   // Live countdown timer for active seasons (Daily / Weekly / Monthly)
   useEffect(() => {
@@ -203,6 +260,14 @@ export const LeaderboardPage = () => {
         </div>
 
         {/* Personal Rank / Guest CTA */}
+        <div className="flex justify-center">
+          <FoxMascot
+            expression={mascotState}
+            size="sm"
+            showCaption={true}
+            className="px-3.5 py-2 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] shadow-xs max-w-md"
+          />
+        </div>
         <MyRankCard
           myRank={leaderboardData?.my_rank}
           isAuthenticated={isAuthenticated}

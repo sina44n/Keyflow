@@ -14,6 +14,9 @@ import {
   Sliders,
   CheckCircle2,
 } from 'lucide-react';
+import InstallAppSettingsSection from './InstallAppSettingsSection';
+import { useFoxMascot } from '../../context/FoxMascotReactContext';
+import { FoxMascot } from '../common/FoxMascot';
 import { useAuth } from '../../context/AuthContext';
 import { authAPI } from '../../utils/api';
 import {
@@ -64,6 +67,7 @@ const WEEKLY_GOAL_OPTIONS = [
  */
 export default function TelemetryProfileModal({ isOpen, onClose, sessions = [], initialTab = 'profile' }) {
   const { user, applyUserSession, logout } = useAuth();
+  const { mascotState } = useFoxMascot();
   const userId = user?.id || null;
 
   // Active navigation tab
@@ -1010,30 +1014,36 @@ export default function TelemetryProfileModal({ isOpen, onClose, sessions = [], 
                   </div>
                 </div>
               )}
+
+              {/* TAB 7: Install KEYFLOW App */}
+              {activeTab === 'install' && <InstallAppSettingsSection />}
             </div>
 
             {/* Right Column: Compact Settings Navigation Card (lg:col-span-4) */}
             <div className="lg:col-span-4 space-y-4">
               {/* User Identity Card */}
               <div className="p-4 rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border)] space-y-3 shadow-xs">
-                <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-2xl bg-[var(--accent)] text-white flex items-center justify-center font-mono font-bold text-base shadow-sm">
-                    {user?.username ? user.username.slice(0, 2).toUpperCase() : 'GS'}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-2xl bg-[var(--accent)] text-white flex items-center justify-center font-mono font-bold text-base shadow-sm shrink-0">
+                      {user?.username ? user.username.slice(0, 2).toUpperCase() : 'GS'}
+                    </div>
+                    <div className="overflow-hidden">
+                      <div className="text-xs font-mono font-bold text-[var(--text-primary)] truncate">
+                        {user?.profile?.display_name || user?.username || 'Guest Typist'}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)] truncate">
+                        {user?.email || 'Local browser session'}
+                      </div>
+                      <div className="flex items-center gap-1 mt-0.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                        <span className="text-[10px] text-emerald-400 font-mono">
+                          {user ? 'Authenticated' : 'Guest Mode'}
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                  <div className="overflow-hidden">
-                    <div className="text-xs font-mono font-bold text-[var(--text-primary)] truncate">
-                      {user?.profile?.display_name || user?.username || 'Guest Typist'}
-                    </div>
-                    <div className="text-[10px] text-[var(--text-muted)] truncate">
-                      {user?.email || 'Local browser session'}
-                    </div>
-                    <div className="flex items-center gap-1 mt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                      <span className="text-[10px] text-emerald-400 font-mono">
-                        {user ? 'Authenticated' : 'Guest Mode'}
-                      </span>
-                    </div>
-                  </div>
+                  <FoxMascot expression={mascotState} size="xs" className="shrink-0" />
                 </div>
 
                 {/* Profile Completion Bar */}
@@ -1049,6 +1059,19 @@ export default function TelemetryProfileModal({ isOpen, onClose, sessions = [], 
                     />
                   </div>
                 </div>
+
+                {/* KEYFLOW Fox Mascot Explanation (read-only settings overview) */}
+                <div
+                  data-testid="fox-mascot-settings-explanation"
+                  className="pt-2 border-t border-[var(--border)]/60 text-[11px] leading-relaxed text-[var(--text-muted)]"
+                >
+                  <p className="font-mono font-bold uppercase tracking-wider text-[10px] text-[var(--text-primary)] mb-1">
+                    KEYFLOW Fox Companion
+                  </p>
+                  <p>
+                    The KEYFLOW Fox reacts to your practice activity, achievements, progress, and return visits. Its expressions change to celebrate your wins and encourage you as you improve.
+                  </p>
+                </div>
               </div>
 
               {/* Navigation Menu Links */}
@@ -1060,6 +1083,7 @@ export default function TelemetryProfileModal({ isOpen, onClose, sessions = [], 
                   { id: 'password', label: 'Change Password', icon: Lock },
                   { id: 'billing', label: 'Subscription & Tier', icon: CreditCard },
                   { id: 'security', label: 'Export & Account Deletion', icon: Shield },
+                  { id: 'install', label: 'Install KEYFLOW App', icon: Download },
                 ].map((item) => {
                   const Icon = item.icon;
                   const isActive = activeTab === item.id;
