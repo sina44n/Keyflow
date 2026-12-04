@@ -1,9 +1,11 @@
 """Games App Views — Recording, personal bests, real-time Likes, and unique Plays."""
 from django.db.models import Count, Q
+from django.utils.cache import patch_cache_control, patch_vary_headers
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.throttling import ScopedRateThrottle
 
 import random
 import string
@@ -39,6 +41,8 @@ class GameStatsView(APIView):
     for every game in KEYFLOW Arcade.
     """
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'public_games_stats'
 
     def get(self, request):
         try:
@@ -112,7 +116,10 @@ class GameStatsView(APIView):
                 'hasLiked': g_id in user_liked_set,
             }
 
-        return Response(response_data, status=status.HTTP_200_OK)
+        response = Response(response_data, status=status.HTTP_200_OK)
+        patch_cache_control(response, private=True, no_store=True)
+        patch_vary_headers(response, ('Authorization', 'X-Guest-ID'))
+        return response
 
 
 class GameLikeToggleView(APIView):

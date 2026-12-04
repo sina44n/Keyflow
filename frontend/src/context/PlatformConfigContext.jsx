@@ -6,7 +6,12 @@
  */
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import { platformAPI, announcementsAPI } from '../utils/api';
+import { announcementsAPI } from '../utils/api';
+import {
+  BACKGROUND_POLL_INTERVAL_MS,
+  fetchPlatformConfigBundle,
+} from '../utils/platformConfigClient';
+import { isDocumentHidden } from '../utils/publicApiCache';
 
 export const PlatformConfigContext = createContext(null);
 
@@ -79,25 +84,23 @@ export const PlatformConfigProvider = ({ children }) => {
   const [dismissedIds, setDismissedIds] = useState(getDismissedAnnouncementIds);
   const [isLoading, setIsLoading] = useState(true);
 
-  const fetchConfigAndAnnouncements = useCallback(async () => {
+  const fetchConfigAndAnnouncements = useCallback(async (reason = 'manual') => {
     try {
-      const [configRes, annRes] = await Promise.allSettled([
-        platformAPI.getConfig(),
-        announcementsAPI.getActive(),
-      ]);
+      const result = await fetchPlatformConfigBundle({ reason });
+      if (!result) return;
 
-      if (configRes.status === 'fulfilled' && configRes.value?.data) {
+      if (result.configData) {
         setConfig((prev) => {
           const next = {
             ...prev,
-            ...configRes.value.data,
+            ...result.configData,
           };
           return areValuesEqual(prev, next) ? prev : next;
         });
       }
 
-      if (annRes.status === 'fulfilled' && annRes.value?.data?.announcements) {
-        const nextAnnouncements = annRes.value.data.announcements;
+      if (Array.isArray(result.announcementsData)) {
+        const nextAnnouncements = result.announcementsData;
         setAnnouncements((prev) =>
           areValuesEqual(prev, nextAnnouncements) ? prev : nextAnnouncements
         );
@@ -110,22 +113,35 @@ export const PlatformConfigProvider = ({ children }) => {
   }, []);
 
   useEffect(() => {
-    fetchConfigAndAnnouncements();
+    fetchConfigAndAnnouncements('init');
 
-    // Re-fetch on custom event (e.g. after Admin saves settings)
-    const handleSync = () => fetchConfigAndAnnouncements();
+    // Re-fetch immediately when explicit local updates are emitted (e.g. Admin saved settings)
+    const handleSync = () => fetchConfigAndAnnouncements('event');
+    const handleFocus = () => {
+      if (isDocumentHidden()) return;
+      fetchConfigAndAnnouncements('focus');
+    };
+
     window.addEventListener('keyflow-config-updated', handleSync);
-    window.addEventListener('focus', handleSync);
+    window.addEventListener('focus', handleFocus);
 
-    // Light periodic refresh every 60 seconds
-    const interval = setInterval(fetchConfigAndAnnouncements, 60000);
+    // Lightweight background refresh (~5 minutes, skipped while tab is hidden)
+    const interval = setInterval(() => {
+      if (isDocumentHidden()) return;
+      fetchConfigAndAnnouncements('poll');
+    }, BACKGROUND_POLL_INTERVAL_MS);
 
     return () => {
       window.removeEventListener('keyflow-config-updated', handleSync);
-      window.removeEventListener('focus', handleSync);
+      window.removeEventListener('focus', handleFocus);
       clearInterval(interval);
     };
   }, [fetchConfigAndAnnouncements]);
+
+  const refreshConfig = useCallback(
+    () => fetchConfigAndAnnouncements('manual'),
+    [fetchConfigAndAnnouncements]
+  );
 
   const dismissAnnouncement = useCallback((id) => {
     setDismissedIds((prev) => {
@@ -156,7 +172,7 @@ export const PlatformConfigProvider = ({ children }) => {
       activeAnnouncements,
       dismissedIds,
       dismissAnnouncement,
-      refreshConfig: fetchConfigAndAnnouncements,
+      refreshConfig,
       isMaintenanceMode: Boolean(config?.maintenance_mode),
       maintenanceMessage: config?.maintenance_message || DEFAULT_CONFIG.maintenance_message,
       isFeatureEnabled,
@@ -167,7 +183,7 @@ export const PlatformConfigProvider = ({ children }) => {
       activeAnnouncements,
       dismissedIds,
       dismissAnnouncement,
-      fetchConfigAndAnnouncements,
+      refreshConfig,
       isFeatureEnabled,
       isLoading,
     ]

@@ -331,9 +331,18 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.AnonRateThrottle',
         'rest_framework.throttling.UserRateThrottle',
     ],
+    # Note: Without Redis/Memcached CACHES configured, Django uses per-process
+    # LocMemCache (so with multiple Gunicorn workers each worker enforces limits locally).
+    # Read-only public endpoints opt into isolated ScopedRateThrottle buckets below so
+    # they cannot exhaust the shared global 'anon' bucket used by auth/write routes.
     'DEFAULT_THROTTLE_RATES': {
         'anon': '100/hour',
         'user': '1000/hour',
+        'public_platform_config': '300/hour',
+        'public_announcements': '300/hour',
+        'public_quotes': '300/hour',
+        'public_games_stats': '300/hour',
+        'public_leaderboard': '600/hour',
     },
 }
 

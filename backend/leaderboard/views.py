@@ -15,10 +15,12 @@ Calculates authentic rankings across:
 import datetime
 import logging
 from django.utils import timezone
+from django.utils.cache import patch_cache_control, patch_vary_headers
 from django.db.models import Count, Avg, Max, Q
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import permissions, status
+from rest_framework.throttling import ScopedRateThrottle
 
 from accounts.models import User
 from practice.models import PracticeSession, Competition, CompetitionParticipant
@@ -48,18 +50,28 @@ class GlobalLeaderboardView(APIView):
       - limit: int between 1 and 100 (default: 10)
     """
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'public_leaderboard'
 
     def get(self, request):
+        user = getattr(request, 'user', None)
+        is_personalized = bool(
+            (user and getattr(user, 'is_authenticated', False))
+            or request.headers.get('Authorization')
+        )
         try:
             from admin_api.models import GlobalPlatformConfig
             if not GlobalPlatformConfig.get_config().leaderboard_enabled:
-                return Response({
+                response = Response({
                     'podium': [],
                     'results': [],
                     'summary': {'total_registered': 0, 'total_participated': 0, 'top_wpm': 0, 'platform_accuracy': 0},
                     'disabled': True,
                     'message': 'Leaderboard is currently paused by platform administration.',
                 }, status=status.HTTP_200_OK)
+                patch_cache_control(response, private=True, no_store=True)
+                patch_vary_headers(response, ('Authorization',))
+                return response
         except Exception:
             pass
 
@@ -507,7 +519,13 @@ class GlobalLeaderboardView(APIView):
             }
 
             serializer = LeaderboardResponseSerializer(response_data)
-            return Response(serializer.data, status=status.HTTP_200_OK)
+            response = Response(serializer.data, status=status.HTTP_200_OK)
+            if is_personalized:
+                patch_cache_control(response, private=True, no_store=True)
+            else:
+                patch_cache_control(response, public=True, max_age=15, stale_while_revalidate=30)
+            patch_vary_headers(response, ('Authorization',))
+            return response
 
         except Exception as exc:
             logger.exception(f"[KEYFLOW Leaderboard] Unexpected error calculating leaderboard: {exc}")
@@ -531,4 +549,7 @@ class GlobalLeaderboardView(APIView):
                 'competitions': None,
             }
             serializer = LeaderboardResponseSerializer(fallback_data)
-            return Response(serializer.data, status=status.HTTP_200_OK)
+            response = Response(serializer.data, status=status.HTTP_200_OK)
+            patch_cache_control(response, private=True, no_store=True)
+            patch_vary_headers(response, ('Authorization',))
+            return response

@@ -47,13 +47,23 @@ const api = axios.create({
 const TOKEN_KEY = 'keyflow_auth_token';
 
 let tokenGetter = null;
+let authTokenVersion = 0;
 export const registerTokenGetter = (fn) => {
   tokenGetter = fn;
 };
 
 export const getStoredToken = () => localStorage.getItem(TOKEN_KEY);
-export const setStoredToken = (token) => localStorage.setItem(TOKEN_KEY, token);
-export const clearStoredToken = () => localStorage.removeItem(TOKEN_KEY);
+export const setStoredToken = (token) => {
+  const nextToken = String(token);
+  if (localStorage.getItem(TOKEN_KEY) !== nextToken) {
+    authTokenVersion += 1;
+    localStorage.setItem(TOKEN_KEY, nextToken);
+  }
+};
+export const clearStoredToken = () => {
+  authTokenVersion += 1;
+  localStorage.removeItem(TOKEN_KEY);
+};
 
 // ---------------------------------------------------------------------------
 // Request Interceptor — inject Clerk Bearer JWT or Knox token
@@ -61,14 +71,23 @@ export const clearStoredToken = () => localStorage.removeItem(TOKEN_KEY);
 api.interceptors.request.use(
   async (config) => {
     // If request already carries an explicit Authorization header, preserve it
-    if (config.headers?.Authorization) {
+    const hasExplicitAuth = Boolean(
+      config.headers?.Authorization ||
+      config.headers?.authorization ||
+      (typeof config.headers?.get === 'function' && config.headers.get('Authorization'))
+    );
+    if (hasExplicitAuth) {
+      config._authTokenVersion = authTokenVersion;
       return config;
     }
 
+    const versionBeforeTokenGetter = authTokenVersion;
     let token = null;
+    let resolvedFromGetter = false;
     if (tokenGetter) {
       try {
         token = await tokenGetter();
+        resolvedFromGetter = Boolean(token);
       } catch {}
     }
     if (!token) {
@@ -86,7 +105,19 @@ api.interceptors.request.use(
           token = null;
         }
       }
+      config._authTokenVersion = authTokenVersion;
+    } else if (
+      resolvedFromGetter &&
+      authTokenVersion !== versionBeforeTokenGetter &&
+      getStoredToken() !== token
+    ) {
+      // Concurrent session/token update occurred while tokenGetter() was pending and
+      // tokenGetter() returned a token that does not match the current stored token.
+      config._authTokenVersion = versionBeforeTokenGetter;
+    } else {
+      config._authTokenVersion = authTokenVersion;
     }
+
     if (token) {
       // If token is JWT (3 dot-separated segments), use Bearer for Clerk
       if (typeof token === 'string' && token.split('.').length === 3) {
@@ -118,10 +149,16 @@ api.interceptors.response.use(
   },
   (error) => {
     if (error.response?.status === 401) {
-      clearStoredToken();
-      // Dispatch a custom event so AuthContext can react
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('keyflow-auth-expired'));
+      const requestVersion = error.config?._authTokenVersion;
+      const isSupersededSession =
+        requestVersion !== undefined && requestVersion < authTokenVersion;
+
+      if (!isSupersededSession) {
+        clearStoredToken();
+        // Dispatch a custom event so AuthContext can react
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('keyflow-auth-expired'));
+        }
       }
     } else if (error.response?.status === 502) {
       console.warn(
@@ -149,7 +186,7 @@ export const authAPI = {
     api.post('/auth/google/', typeof payload === 'string' ? { id_token: payload } : payload),
   logout: () => api.post('/auth/logout/'),
   logoutAll: () => api.post('/auth/logout-all/'),
-  me: () => api.get('/auth/me/'),
+  me: (config) => (config !== undefined ? api.get('/auth/me/', config) : api.get('/auth/me/')),
   updateMe: (data) => api.patch('/auth/me/', data),
   deleteAccount: (password) => api.delete('/auth/me/', { data: { password } }),
   changePassword: (data) => api.post('/auth/change-password/', data),

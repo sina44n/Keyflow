@@ -584,8 +584,20 @@ async function createContextHarness() {
   const generated = await bundle.generate({ format: 'cjs' });
   await bundle.close();
   const dom = createDomEnvironment();
+  let clockOffsetMs = 0;
+  const HostDate = Date;
+  class HarnessDate extends HostDate {
+    constructor(...args) {
+      if (args.length === 0) super(HostDate.now() + clockOffsetMs);
+      else super(...args);
+    }
+    static now() {
+      return HostDate.now() + clockOffsetMs;
+    }
+  }
   const sandbox = {
     ...dom.windowObj,
+    Date: HarnessDate,
     module: { exports: {} },
     exports: {},
     require: () => { throw new Error('unexpected require in test VM'); },
@@ -604,6 +616,7 @@ async function createContextHarness() {
   vm.runInContext(generated.output[0].code, sandbox);
 
   const settle = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+  const advanceTime = (ms) => { clockOffsetMs += ms; };
   const resetObs = () => {
     sandbox.__OBS__.i18nValues.length = 0;
     sandbox.__OBS__.i18nConsumerRenders = 0;
@@ -616,7 +629,7 @@ async function createContextHarness() {
     sandbox.__OBS__.authConsumerRenders = 0;
   };
 
-  return { sandbox, dom, settle, resetObs, dispose: async () => {
+  return { sandbox, dom, settle, advanceTime, resetObs, dispose: async () => {
     sandbox.__UNMOUNT_REAL_APP__();
     await settle(15);
     dom.cleanupTimers();
@@ -721,12 +734,13 @@ describe('KEYFLOW Phase 5.3 — Real Clerk & React Context Optimization Suite', 
       assert.strictEqual(h.sandbox.__OBS__.latestPlatform.config, baselineConfig);
       assert.strictEqual(h.sandbox.__OBS__.latestPlatform.activeAnnouncements, baselineActiveAnnouncements);
 
-      // Genuine maintenance mode + feature flag change propagates immediately
+      // Genuine maintenance mode + feature flag change propagates immediately after focus cooldown
       h.sandbox.__MOCK_API__.configResponse = {
         ...origCfg,
         maintenance_mode: true,
         custom_text_enabled: false,
       };
+      h.advanceTime(61000);
       h.sandbox.dispatchEvent(new h.sandbox.Event('focus'));
       await h.settle(25);
 

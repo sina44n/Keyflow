@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { resolveKeyToFinger } from './touchTypingMap.js';
+import {
+  readReducedMotionSnapshot,
+  subscribeToReducedMotionPreference,
+} from './reducedMotionPreference.js';
 
 /**
  * Procedural Anatomical 3D Skinned Hand Rig Engine for KEYFLOW.
@@ -605,6 +609,23 @@ export function createHandRigMesh(texture = null) {
 export function createHandAnimationController(boneMap) {
   // Map of active finger animations: fingerName -> AnimationState
   const activeAnimations = new Map();
+  let cachedReducedMotion = null;
+  let unsubscribeReducedMotion = null;
+
+  function resolveFallbackReducedMotion() {
+    if (cachedReducedMotion !== null) {
+      return cachedReducedMotion;
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      unsubscribeReducedMotion = subscribeToReducedMotionPreference({
+        onChange: (enabled) => {
+          cachedReducedMotion = Boolean(enabled);
+        },
+      });
+      return Boolean(cachedReducedMotion);
+    }
+    return readReducedMotionSnapshot();
+  }
 
   // Cache initial resting local positions and rotations for all 32 bones
   const restTransforms = {};
@@ -640,10 +661,11 @@ export function createHandAnimationController(boneMap) {
       return;
     }
 
-    // Check prefers-reduced-motion
-    const prefersReducedMotion = typeof window !== 'undefined' &&
-      window.matchMedia &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Use caller-provided cached reduced-motion state when available to avoid per-keystroke queries
+    const prefersReducedMotion =
+      typeof options.reducedMotion === 'boolean'
+        ? options.reducedMotion
+        : resolveFallbackReducedMotion();
 
     // In Three.js: X is -450..450 (same direction as SVG dx)
     // Three.js Y is -175..175 (opposite direction to SVG dy, because SVG Y increases downwards)
@@ -849,10 +871,19 @@ export function createHandAnimationController(boneMap) {
     return list;
   }
 
+  function dispose() {
+    if (unsubscribeReducedMotion) {
+      unsubscribeReducedMotion();
+      unsubscribeReducedMotion = null;
+    }
+    cachedReducedMotion = null;
+  }
+
   return {
     triggerKeystroke,
     update,
     resetAll,
+    dispose,
     getActiveCount: () => activeAnimations.size,
     getRestTransform: (boneName) => restTransforms[boneName],
     getDiagnostics,

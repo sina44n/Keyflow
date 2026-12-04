@@ -154,10 +154,10 @@ export default defineConfig({
         codeSplitting: {
           minSize: 0,
           groups: [
-            { name: 'vendor-clerk', test: /[\\/]node_modules[\\/]@clerk/, priority: 40 },
-            { name: 'vendor-three', test: /[\\/]node_modules[\\/]three[\\/]/, priority: 35 },
-            { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom)/, priority: 30 },
-            { name: 'vendor-lucide', test: /[\\/]node_modules[\\/]lucide-react/, priority: 25 },
+            { name: 'vendor-react', test: /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|react-router-dom)[\\/]/, priority: 50 },
+            { name: 'vendor-three', test: /[\\/]node_modules[\\/]three[\\/]/, priority: 45 },
+            { name: 'vendor-clerk', test: /[\\/]node_modules[\\/]@clerk[\\/]/, priority: 35 },
+            { name: 'vendor-lucide', test: /[\\/]node_modules[\\/]lucide-react[\\/]/, priority: 25 },
             { name: 'vendor', test: /[\\/]node_modules[\\/]/, priority: 10 },
             { name: 'stage-meta', test: /[\\/]src[\\/]data[\\/]stageMeta\.js/, priority: 28 },
             { name: 'stage-units-index', test: /[\\/]src[\\/]data[\\/]stageUnitsIndex\.js/, priority: 21 },

@@ -25,9 +25,10 @@ describe('KEYFLOW — Clerk Authentication Frontend Architecture & Contracts', (
       'App.jsx must wrap application with ClerkProvider using publishable key'
     );
     assert.ok(
-      appContent.includes('<AuthProvider isClerkConfigured={true}>{router}</AuthProvider>') &&
-      appContent.includes('<AuthProvider isClerkConfigured={false}>{router}</AuthProvider>'),
-      'App.jsx must pass isClerkConfigured flag to AuthProvider'
+      appContent.includes('<AuthProvider isClerkConfigured={true}>') &&
+      appContent.includes('isClerkActive={false}') &&
+      appContent.includes('<AuthProvider isClerkConfigured={false}>'),
+      'App.jsx must pass isClerkConfigured flag and Clerk activation isolation to AuthProvider'
     );
   });
 

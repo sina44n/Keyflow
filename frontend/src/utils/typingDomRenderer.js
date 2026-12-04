@@ -201,9 +201,8 @@ export function syncCharacterSpanElement(
   if (spanEl.className !== next.className) {
     spanEl.className = next.className;
   }
-  const desiredColor = next.isCurrent ? 'var(--text-primary)' : '';
-  if (spanEl.style.color !== desiredColor) {
-    spanEl.style.color = desiredColor;
+  if (spanEl.style?.color) {
+    spanEl.style.color = '';
   }
   if (spanEl.dataset.charStatus !== next.status) {
     spanEl.dataset.charStatus = next.status;

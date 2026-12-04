@@ -37,7 +37,11 @@ async function loadHand3dModuleWithEnv({
 
   const listeners = { document: new Map(), canvas: new Map() };
   const rafQueue = new Map();
+  const timerQueue = new Map();
+  const idleQueue = new Map();
   let rafSeq = 1;
+  let timerSeq = 1;
+  let idleSeq = 1;
   let nowMs = 1000;
   let renderCount = 0;
   let contextLost = false;
@@ -52,6 +56,31 @@ async function loadHand3dModuleWithEnv({
   let stateCursor = 0;
   const refs = [];
   let refCursor = 0;
+
+  const mockSetTimeout = (fn, delayMs = 0) => {
+    const id = timerSeq++;
+    const due = nowMs + Math.max(0, Number(delayMs) || 0);
+    timerQueue.set(id, { fn, due });
+    return { id, [Symbol.toPrimitive]: () => id, unref: () => {} };
+  };
+  const mockClearTimeout = (handle) => {
+    const id = typeof handle === 'object' && handle !== null ? handle.id : handle;
+    timerQueue.delete(id);
+  };
+  const mockFetch = async () => ({
+    ok: true,
+    status: 200,
+    blob: async () => ({ size: 1024, type: 'image/png' }),
+  });
+  const mockCreateImageBitmap = async () => ({
+    width: 1500,
+    height: 728,
+    close() {
+      this.width = 0;
+      this.height = 0;
+      disposedResources.push('bitmap');
+    },
+  });
 
   const canvasListeners = listeners.canvas;
   const mockCanvas = {
@@ -85,6 +114,14 @@ async function loadHand3dModuleWithEnv({
 
   const mockWindow = {
     devicePixelRatio: 1,
+    requestIdleCallback: (cb) => {
+      const id = idleSeq++;
+      idleQueue.set(id, cb);
+      return id;
+    },
+    cancelIdleCallback: (id) => {
+      idleQueue.delete(id);
+    },
     matchMedia: () => ({
       get matches() { return currentReducedMotion; },
       addEventListener: (_e, fn) => mediaListeners.add(fn),
@@ -146,6 +183,7 @@ async function loadHand3dModuleWithEnv({
       setPixelRatio() {}
       setSize() {}
       getContext() { return glContext; }
+      async compileAsync() {}
       render() {
         if (contextLost) throw new Error('Should never render while WebGL context is lost');
         renderCount += 1;
@@ -162,14 +200,18 @@ async function loadHand3dModuleWithEnv({
     },
     DirectionalLight: class { constructor() { this.position = { set() {} }; } },
     AmbientLight: class {},
-    TextureLoader: class {
-      load(_url, onLoad) {
-        onLoad({
-          colorSpace: null,
-          generateMipmaps: true,
-          minFilter: null,
-          dispose: () => disposedResources.push('texture'),
-        });
+    Texture: class {
+      constructor(image) {
+        this.image = image;
+        this.colorSpace = null;
+        this.generateMipmaps = true;
+        this.minFilter = null;
+        this.premultiplyAlpha = true;
+        this.flipY = true;
+        this.needsUpdate = false;
+      }
+      dispose() {
+        disposedResources.push('texture');
       }
     },
   };
@@ -201,12 +243,14 @@ async function loadHand3dModuleWithEnv({
   const factory = new Function(
     'React', 'useEffect', 'useLayoutEffect', 'useRef', 'useState', 'useCallback', '_jsx', '_jsxs',
     'THREE', 'createHandRigMesh', 'createHandAnimationController', '__mockImportMeta',
-    `${stripped}\nreturn { Hand3DGuide, createHandFramePacer, resetHandFramePacer, stepHandFramePacing, HAND_FRAME_INTERVAL_MS };`
+    'setTimeout', 'clearTimeout', 'fetch', 'createImageBitmap',
+    `${stripped}\nreturn { Hand3DGuide, createHandFramePacer, resetHandFramePacer, stepHandFramePacing, HAND_FRAME_INTERVAL_MS, clearHandTextureCacheForTests };`
   );
 
   const mod = factory(
     ReactStub, useEffect, useLayoutEffect, useRef, useState, useCallback, jsx, jsx,
-    THREEStub, createHandRigMesh, createHandAnimationController, { env: { PROD: true } }
+    THREEStub, createHandRigMesh, createHandAnimationController, { env: { PROD: true } },
+    mockSetTimeout, mockClearTimeout, mockFetch, mockCreateImageBitmap
   );
 
   function mount(props = {}) {
@@ -234,6 +278,38 @@ async function loadHand3dModuleWithEnv({
     }
   }
 
+  async function flushMicrotasks(turns = 8) {
+    for (let i = 0; i < turns; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  async function flushStartup(maxSteps = 40) {
+    await flushMicrotasks();
+    for (let step = 0; step < maxSteps; step++) {
+      if (idleQueue.size > 0) {
+        const entries = Array.from(idleQueue.entries());
+        idleQueue.clear();
+        for (const [, cb] of entries) cb({ didTimeout: false, timeRemaining: () => 50 });
+        await flushMicrotasks();
+        continue;
+      }
+      if (timerQueue.size > 0) {
+        const sorted = Array.from(timerQueue.entries()).sort((a, b) => a[1].due - b[1].due);
+        const [id, entry] = sorted[0];
+        timerQueue.delete(id);
+        if (entry.due > nowMs) nowMs = entry.due;
+        entry.fn();
+        await flushMicrotasks();
+        continue;
+      }
+      await flushMicrotasks(4);
+      if (idleQueue.size === 0 && timerQueue.size === 0) {
+        break;
+      }
+    }
+  }
+
   function flushRaf(stepMs = 16.6667) {
     nowMs += stepMs;
     const entries = Array.from(rafQueue.entries());
@@ -242,6 +318,9 @@ async function loadHand3dModuleWithEnv({
   }
 
   function restoreGlobals() {
+    timerQueue.clear();
+    idleQueue.clear();
+    mod.clearHandTextureCacheForTests?.();
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
     globalThis.localStorage = prevLocalStorage;
@@ -254,6 +333,7 @@ async function loadHand3dModuleWithEnv({
   return {
     mod,
     mount,
+    flushStartup,
     flushRaf,
     getNow: () => nowMs,
     getBridge: () => bridgeApi,
@@ -432,10 +512,10 @@ describe('Phase 5.2: Hand3DGuide Adaptive Frame Pacing & WebGL Lifecycle Recover
       const env = await loadHand3dModuleWithEnv();
       try {
         env.mount();
-        // Flush initial mount rAF
-        env.flushRaf(16.7);
+        // Complete staged startup & initial textured render
+        await env.flushStartup();
         const initialRenders = env.getStats().renderCount;
-        assert.ok(initialRenders >= 1, 'Initial static render must occur after mount');
+        assert.strictEqual(initialRenders, 1, 'Initial static render must occur exactly once after mount and texture bind');
 
         // Start active stroke -> starts single rAF loop
         env.getBridge().triggerKeystroke('f');
@@ -497,7 +577,7 @@ describe('Phase 5.2: Hand3DGuide Adaptive Frame Pacing & WebGL Lifecycle Recover
       const env = await loadHand3dModuleWithEnv();
       try {
         env.mount();
-        env.flushRaf(16.7);
+        await env.flushStartup();
 
         for (const ch of ['a', 's', 'd', 'f', 'j', 'k']) {
           env.getBridge().triggerKeystroke(ch);
@@ -512,7 +592,7 @@ describe('Phase 5.2: Hand3DGuide Adaptive Frame Pacing & WebGL Lifecycle Recover
       const env = await loadHand3dModuleWithEnv();
       try {
         env.mount();
-        env.flushRaf(16.7);
+        await env.flushStartup();
 
         env.getBridge().triggerKeystroke('f');
         const beforeHideRenders = env.getStats().renderCount;
@@ -540,7 +620,7 @@ describe('Phase 5.2: Hand3DGuide Adaptive Frame Pacing & WebGL Lifecycle Recover
       const env = await loadHand3dModuleWithEnv({ reducedMotionMedia: true });
       try {
         env.mount();
-        env.flushRaf(16.7);
+        await env.flushStartup();
         const staticRenders = env.getStats().renderCount;
 
         env.getBridge().triggerKeystroke('f');
@@ -562,7 +642,7 @@ describe('Phase 5.2: Hand3DGuide Adaptive Frame Pacing & WebGL Lifecycle Recover
     it('cleans up animation frames, ResizeObserver, WebGL resources, and event listeners on unmount', async () => {
       const env = await loadHand3dModuleWithEnv();
       env.mount();
-      env.flushRaf(16.7);
+      await env.flushStartup();
       env.getBridge().triggerKeystroke('f');
       assert.strictEqual(env.getStats().pendingRafCount, 1);
       assert.ok(env.getStats().docListenerCount >= 1);

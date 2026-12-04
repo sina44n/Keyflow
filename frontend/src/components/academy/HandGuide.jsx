@@ -35,8 +35,8 @@ function resolveTipState(nextChar) {
     activeFinger === 'thumb'
       ? [FINGERTIP_POSITIONS['left-thumb'], FINGERTIP_POSITIONS['right-thumb']].filter(Boolean)
       : FINGERTIP_POSITIONS[activeFinger]
-      ? [FINGERTIP_POSITIONS[activeFinger]]
-      : [];
+        ? [FINGERTIP_POSITIONS[activeFinger]]
+        : [];
 
   return {
     tips,
@@ -56,71 +56,120 @@ export const HandGuide = React.memo(function HandGuide({
   void hideHandsImage;
 
   const tipGroupRefs = useRef([null, null]);
-  const tipOuterCircleRefs = useRef([null, null]);
-  const tipInnerCircleRefs = useRef([null, null]);
+  const tipDotGroupRefs = useRef([null, null]);
   const dirGroupRefs = useRef([null, null]);
   const dirLineRefs = useRef([null, null]);
   const dirDotRefs = useRef([null, null]);
   const isVisibleRef = useRef(isVisible);
+  const lastSyncedRef = useRef({ hasSynced: false, isVisible: null, targetChar: undefined });
+  const slotCacheRef = useRef([
+    { el: null, display: 'none', dotTransform: '', dirDisplay: 'none', x1: '0', y1: '0', x2: '0', y2: '0', dirDotTransform: '' },
+    { el: null, display: 'none', dotTransform: '', dirDisplay: 'none', x1: '0', y1: '0', x2: '0', y2: '0', dirDotTransform: '' },
+  ]);
 
   const syncTipSlot = useCallback((slotIdx, tip, targetPos, showDirection) => {
     const groupEl = tipGroupRefs.current[slotIdx];
     if (!groupEl) return;
 
+    let cache = slotCacheRef.current[slotIdx];
+    if (cache.el !== groupEl) {
+      cache = {
+        el: groupEl,
+        display: 'none',
+        dotTransform: '',
+        dirDisplay: 'none',
+        x1: '0',
+        y1: '0',
+        x2: '0',
+        y2: '0',
+        dirDotTransform: '',
+      };
+      slotCacheRef.current[slotIdx] = cache;
+    }
+
     if (!tip) {
-      if (groupEl.style.display !== 'none') {
+      if (cache.display !== 'none') {
         groupEl.style.display = 'none';
+        cache.display = 'none';
       }
       return;
     }
 
-    if (groupEl.style.display !== 'inline') {
+    if (cache.display !== 'inline') {
       groupEl.style.display = 'inline';
+      cache.display = 'inline';
     }
 
-    const outerEl = tipOuterCircleRefs.current[slotIdx];
-    const innerEl = tipInnerCircleRefs.current[slotIdx];
-    const cxStr = String(tip.x);
-    const cyStr = String(tip.y);
-    if (outerEl) {
-      if (outerEl.getAttribute('cx') !== cxStr) outerEl.setAttribute('cx', cxStr);
-      if (outerEl.getAttribute('cy') !== cyStr) outerEl.setAttribute('cy', cyStr);
-    }
-    if (innerEl) {
-      if (innerEl.getAttribute('cx') !== cxStr) innerEl.setAttribute('cx', cxStr);
-      if (innerEl.getAttribute('cy') !== cyStr) innerEl.setAttribute('cy', cyStr);
+    const dotGroupEl = tipDotGroupRefs.current[slotIdx];
+    const nextDotTransform = `translate(${tip.x} ${tip.y})`;
+    if (dotGroupEl && cache.dotTransform !== nextDotTransform) {
+      dotGroupEl.setAttribute('transform', nextDotTransform);
+      cache.dotTransform = nextDotTransform;
     }
 
     const dirGroup = dirGroupRefs.current[slotIdx];
     if (dirGroup) {
       if (showDirection && targetPos) {
-        if (dirGroup.style.display !== 'inline') dirGroup.style.display = 'inline';
+        if (cache.dirDisplay !== 'inline') {
+          dirGroup.style.display = 'inline';
+          cache.dirDisplay = 'inline';
+        }
         const lineEl = dirLineRefs.current[slotIdx];
         const dotEl = dirDotRefs.current[slotIdx];
         if (lineEl) {
-          lineEl.setAttribute('x1', cxStr);
-          lineEl.setAttribute('y1', String(tip.y - 4));
-          lineEl.setAttribute('x2', String(targetPos.x));
-          lineEl.setAttribute('y2', String(targetPos.y + (targetPos.y > tip.y ? -8 : 8)));
+          const x1 = String(tip.x);
+          const y1 = String(tip.y - 4);
+          const x2 = String(targetPos.x);
+          const y2 = String(targetPos.y + (targetPos.y > tip.y ? -8 : 8));
+          if (cache.x1 !== x1) {
+            lineEl.setAttribute('x1', x1);
+            cache.x1 = x1;
+          }
+          if (cache.y1 !== y1) {
+            lineEl.setAttribute('y1', y1);
+            cache.y1 = y1;
+          }
+          if (cache.x2 !== x2) {
+            lineEl.setAttribute('x2', x2);
+            cache.x2 = x2;
+          }
+          if (cache.y2 !== y2) {
+            lineEl.setAttribute('y2', y2);
+            cache.y2 = y2;
+          }
         }
         if (dotEl) {
-          dotEl.setAttribute('cx', String(targetPos.x));
-          dotEl.setAttribute('cy', String(targetPos.y));
+          const nextDirDotTransform = `translate(${targetPos.x} ${targetPos.y})`;
+          if (cache.dirDotTransform !== nextDirDotTransform) {
+            dotEl.setAttribute('transform', nextDirDotTransform);
+            cache.dirDotTransform = nextDirDotTransform;
+          }
         }
-      } else if (dirGroup.style.display !== 'none') {
+      } else if (cache.dirDisplay !== 'none') {
         dirGroup.style.display = 'none';
+        cache.dirDisplay = 'none';
       }
     }
   }, []);
 
   const syncTarget = useCallback(
     (nextChar) => {
-      if (!isVisibleRef.current) {
+      const normalized = nextChar ?? null;
+      const visible = Boolean(isVisibleRef.current);
+      const last = lastSyncedRef.current;
+      if (last.hasSynced && last.isVisible === visible && (last.targetChar === normalized || !visible)) {
+        return;
+      }
+      last.hasSynced = true;
+      last.isVisible = visible;
+      last.targetChar = normalized;
+
+      if (!visible) {
         syncTipSlot(0, null, null, false);
         syncTipSlot(1, null, null, false);
         return;
       }
-      const { tips, targetPos, isHomeRowTarget } = resolveTipState(nextChar);
+      const { tips, targetPos, isHomeRowTarget } = resolveTipState(normalized);
       const showDir = !isHomeRowTarget && Boolean(targetPos);
       syncTipSlot(0, tips[0] || null, targetPos, showDir);
       syncTipSlot(1, tips[1] || null, targetPos, showDir);
@@ -168,24 +217,27 @@ export const HandGuide = React.memo(function HandGuide({
           style={{ display: 'none' }}
           data-no-transition="true"
         >
-          <circle
-            ref={(el) => { tipOuterCircleRefs.current[slotIdx] = el; }}
-            cx="0"
-            cy="0"
-            r="4.5"
-            fill="#801424"
-            opacity="0.85"
+          <g
+            ref={(el) => { tipDotGroupRefs.current[slotIdx] = el; }}
             data-no-transition="true"
-          />
-          <circle
-            ref={(el) => { tipInnerCircleRefs.current[slotIdx] = el; }}
-            cx="0"
-            cy="0"
-            r="2.2"
-            fill="#FFFFFF"
-            opacity="0.95"
-            data-no-transition="true"
-          />
+          >
+            <circle
+              cx="0"
+              cy="0"
+              r="4.5"
+              fill="#801424"
+              opacity="0.85"
+              data-no-transition="true"
+            />
+            <circle
+              cx="0"
+              cy="0"
+              r="2.2"
+              fill="#FFFFFF"
+              opacity="0.95"
+              data-no-transition="true"
+            />
+          </g>
           <g
             ref={(el) => { dirGroupRefs.current[slotIdx] = el; }}
             style={{ display: 'none' }}

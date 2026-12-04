@@ -206,8 +206,10 @@ describe('Phase 2: Character Rendering & DOM Optimization', () => {
       });
       assert.equal(spans[0].className, 'char-correct typing-char');
       assert.equal(spans[1].dataset.charStatus, 'current');
-      assert.equal(spans[1].style.color, 'var(--text-primary)');
+      assert.equal(spans[1].style.color, '');
       assert.equal(spans[2].dataset.charStatus, 'untyped');
+      const cssSrc = fs.readFileSync(path.resolve(__dirname, '../index.css'), 'utf-8');
+      assert.ok(cssSrc.includes('.typing-char[data-char-status="current"] { color: var(--text-primary); }'));
 
       // Wrong key + backspace + corrected key
       corrected.add(1);

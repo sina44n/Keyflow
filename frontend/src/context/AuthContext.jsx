@@ -23,6 +23,7 @@ import {
   getStoredToken,
   registerTokenGetter,
 } from '../utils/api';
+import { isJwtFormatToken } from '../utils/clerkBootPolicy';
 import {
   setLessonProgressUser,
   syncLessonProgressFromBackend,
@@ -160,6 +161,42 @@ const applyUserSession = async (userData) => {
   }
 };
 
+const isAuthRejectionError = (error) => error?.response?.status === 401;
+
+const isExplicitPermanentRevocationError = (error) => {
+  if (!error) return false;
+  const code = String(error?.code || error?.errors?.[0]?.code || '').toLowerCase();
+  const msg = String(
+    error?.message ||
+    error?.errors?.[0]?.message ||
+    error?.response?.data?.detail ||
+    ''
+  ).toLowerCase();
+  return (
+    code.includes('session_not_found') ||
+    code.includes('session_revoked') ||
+    code.includes('signed_out') ||
+    msg.includes('permanently revoked') ||
+    msg.includes('session revoked') ||
+    msg.includes('session expired and cannot be refreshed')
+  );
+};
+
+const isValidUserPayload = (data) =>
+  Boolean(
+    data &&
+    typeof data === 'object' &&
+    !Array.isArray(data) &&
+    (data.id || data.pk || data.clerk_id || data.username || data.email)
+  );
+
+const isNetworkOrUnavailableError = (error) => {
+  if (!error) return false;
+  if (!error.response) return true;
+  const status = error.response.status;
+  return status === 502 || status === 503 || status === 504;
+};
+
 /**
  * Inner Consumer when ClerkProvider is active.
  * Uses official Clerk hooks: useClerkAuth, useClerkUser, useClerk.
@@ -192,10 +229,50 @@ const ClerkAuthBridge = ({ children }) => {
   const [isSyncing, setIsSyncing] = useState(false);
   const [settledClerkId, setSettledClerkId] = useState(null);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [authError, setAuthError] = useState(null);
+  const [clerkLoadError, setClerkLoadError] = useState(() => clerk?.status === 'error');
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
   const syncedClerkIdRef = useRef(null);
+  const activeClerkUserIdRef = useRef(null);
+  const lastSyncClerkIdRef = useRef(null);
+  const syncGenerationRef = useRef(0);
+  const rejectedSyncRef = useRef({ clerkId: null, token: null });
+  const rejectedTokensRef = useRef(new Set());
+  const signingOutRejectedRef = useRef(false);
   const mountedRef = useRef(true);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Settle loading if Clerk explicitly enters an initialization error state (e.g. CDN load failure/timeout)
+  // while never assuming a visitor is signed out as long as Clerk is still actively loading.
+  useEffect(() => {
+    if (isLoaded || typeof clerk?.on !== 'function') return;
+    let isActive = true;
+    const activeClerk = clerk;
+    const handleStatus = (nextStatus) => {
+      if (!isActive || clerkRef.current !== activeClerk) return;
+      if (nextStatus === 'error') {
+        setClerkLoadError(true);
+      } else if (nextStatus === 'ready' || nextStatus === 'loaded') {
+        setClerkLoadError(false);
+      }
+    };
+    activeClerk.on('status', handleStatus);
+    return () => {
+      isActive = false;
+      try {
+        activeClerk.off?.('status', handleStatus);
+      } catch {}
+    };
+  }, [clerk, isLoaded]);
+
   const clerkUserId = clerkUser?.id ?? null;
+  const isClerkFailed = !isLoaded && (clerk?.status === 'error' || clerkLoadError);
   const needsClerkSync = Boolean(
     isLoaded &&
     isSignedIn &&
@@ -203,14 +280,17 @@ const ClerkAuthBridge = ({ children }) => {
     settledClerkId !== clerkUserId
   );
   // Keep initial readiness true while Clerk loads, resolve guest readiness in a single commit
-  // once isLoaded turns true, and gate signed-in sessions synchronously until backend sync settles.
-  const effectiveIsSyncing = !isLoaded || isSyncing || needsClerkSync;
+  // once isLoaded turns true (or Clerk fails initialization), and gate signed-in sessions cleanly.
+  const effectiveIsSyncing = (!isLoaded && !isClerkFailed) || isSyncing || needsClerkSync;
 
-  // Register Clerk dynamic token getter with Axios client
+  // Register Clerk dynamic token getter with Axios client (refusing rejected JWTs)
   useEffect(() => {
     registerTokenGetter(async () => {
       try {
         const token = await getTokenRef.current?.();
+        if (token && rejectedTokensRef.current.has(token)) {
+          return null;
+        }
         return token;
       } catch {
         return null;
@@ -220,46 +300,165 @@ const ClerkAuthBridge = ({ children }) => {
 
   // Synchronize Clerk user identity with Django PostgreSQL backend
   useEffect(() => {
+    activeClerkUserIdRef.current = isSignedIn && clerkUser ? clerkUser.id : null;
+
     if (!isLoaded) return;
 
     if (!isSignedIn || !clerkUser) {
+      syncGenerationRef.current += 1;
       if (djangoUser) {
         setDjangoUser(null);
         applyUserSession(null);
       }
       setIsSyncing((prev) => (prev ? false : prev));
       syncedClerkIdRef.current = null;
+      lastSyncClerkIdRef.current = null;
+      rejectedSyncRef.current = { clerkId: null, token: null };
+      setAuthError((prev) => (prev !== null ? null : prev));
       setSettledClerkId((prev) => (prev !== null ? null : prev));
       return;
     }
 
     // If already synchronized for this exact Clerk ID, skip redundant sync
     if (syncedClerkIdRef.current === clerkUser.id && djangoUser) {
+      lastSyncClerkIdRef.current = clerkUser.id;
       setIsSyncing((prev) => (prev ? false : prev));
       setSettledClerkId((prev) => (prev === clerkUser.id ? prev : clerkUser.id));
       return;
     }
 
     let isMounted = true;
-    setIsSyncing(true);
+    const capturedClerkId = clerkUser.id;
+    const syncAttemptId = ++syncGenerationRef.current;
+    if (lastSyncClerkIdRef.current && lastSyncClerkIdRef.current !== capturedClerkId) {
+      setAuthError((prev) => (prev !== null ? null : prev));
+    }
+    lastSyncClerkIdRef.current = capturedClerkId;
+
+    const isCurrentSyncOperation = () => {
+      if (!isMounted || !mountedRef.current) return false;
+      if (syncGenerationRef.current !== syncAttemptId) return false;
+      if (activeClerkUserIdRef.current !== capturedClerkId) return false;
+      const liveClerkUserId = clerkRef.current?.user?.id;
+      if (liveClerkUserId && liveClerkUserId !== capturedClerkId) return false;
+      return true;
+    };
 
     const performSync = async () => {
-      try {
-        const token = await getTokenRef.current?.();
-        if (!token) {
-          if (isMounted) {
-            syncedClerkIdRef.current = null;
-            setSettledClerkId(clerkUser.id);
-            setIsSyncing(false);
+      let token = null;
+      let hasAttemptedMeFallback = false;
+
+      const buildOfflineFallbackSession = async () => {
+        if (!isCurrentSyncOperation() || !clerkUser) return;
+        const fallbackUser = {
+          id: clerkUser.id,
+          email: clerkUser.primaryEmailAddress?.emailAddress || '',
+          username:
+            clerkUser.username ||
+            (clerkUser.primaryEmailAddress?.emailAddress
+              ? clerkUser.primaryEmailAddress.emailAddress.split('@')[0]
+              : 'typist'),
+          clerk_id: clerkUser.id,
+          is_email_verified: Boolean(
+            clerkUser.primaryEmailAddress?.verification?.status === 'verified'
+          ),
+          profile: {
+            display_name:
+              clerkUser.fullName || clerkUser.firstName || clerkUser.username || 'Typist',
+            avatar_url: (clerkUser.hasImage !== false && isAuthenticAvatarUrl(clerkUser.imageUrl))
+              ? clerkUser.imageUrl
+              : '',
+          },
+          preferences: {},
+          is_offline_fallback: true,
+          isOfflineFallback: true,
+        };
+        if (!isCurrentSyncOperation()) return;
+        syncedClerkIdRef.current = capturedClerkId;
+        setSettledClerkId(capturedClerkId);
+        setAuthError(null);
+        setDjangoUser(fallbackUser);
+        await applyUserSession(fallbackUser);
+      };
+
+      const finalizeRejectedSession = async (rejectedToken, reasonDetail) => {
+        if (!isCurrentSyncOperation()) return;
+        clearStoredToken();
+        if (rejectedToken) {
+          if (rejectedTokensRef.current.size >= 10) rejectedTokensRef.current.clear();
+          rejectedTokensRef.current.add(rejectedToken);
+        }
+        rejectedSyncRef.current = { clerkId: capturedClerkId, token: rejectedToken || null };
+        syncedClerkIdRef.current = null;
+        setDjangoUser(null);
+        await applyUserSession(null);
+        if (!isCurrentSyncOperation()) return;
+        setAuthError(
+          reasonDetail || 'Your authentication session was rejected. Please sign in again.'
+        );
+        setSettledClerkId(capturedClerkId);
+        setIsSyncing(false);
+
+        if (
+          isCurrentSyncOperation() &&
+          !signingOutRejectedRef.current &&
+          typeof clerkRef.current?.signOut === 'function'
+        ) {
+          signingOutRejectedRef.current = true;
+          try {
+            await clerkRef.current.signOut();
+          } catch (signOutErr) {
+            console.warn('[KEYFLOW Clerk] Rejected session cleanup signOut notice:', signOutErr?.message);
+          } finally {
+            signingOutRejectedRef.current = false;
           }
+        }
+      };
+
+      const recordServerFailure = async (statusMsg, { markTokenRejected = null } = {}) => {
+        if (!isCurrentSyncOperation()) return;
+        clearStoredToken();
+        if (markTokenRejected) {
+          if (rejectedTokensRef.current.size >= 10) rejectedTokensRef.current.clear();
+          rejectedTokensRef.current.add(markTokenRejected);
+          rejectedSyncRef.current = { clerkId: capturedClerkId, token: markTokenRejected };
+        }
+        syncedClerkIdRef.current = null;
+        setDjangoUser(null);
+        await applyUserSession(null);
+        if (!isCurrentSyncOperation()) return;
+        setAuthError(statusMsg || 'Unable to verify authentication with the server.');
+        setSettledClerkId(capturedClerkId);
+      };
+
+      try {
+        token = await getTokenRef.current?.();
+        if (!isCurrentSyncOperation()) return;
+        if (!token) {
+          clearStoredToken();
+          syncedClerkIdRef.current = null;
+          setSettledClerkId(capturedClerkId);
+          setIsSyncing(false);
           return;
         }
 
-        // Keep local token cache in sync for non-Clerk helper routines
-        setStoredToken(token);
+        if (
+          rejectedTokensRef.current.has(token) ||
+          (rejectedSyncRef.current.clerkId === capturedClerkId &&
+            rejectedSyncRef.current.token === token)
+        ) {
+          clearStoredToken();
+          syncedClerkIdRef.current = null;
+          setSettledClerkId(capturedClerkId);
+          setIsSyncing(false);
+          return;
+        }
+
+        setIsSyncing(true);
+        setAuthError((prev) => (prev !== null ? null : prev));
 
         const syncPayload = {
-          clerk_id: clerkUser.id,
+          clerk_id: capturedClerkId,
           display_name: clerkUser.fullName || clerkUser.firstName || clerkUser.username || '',
           avatar_url: (clerkUser.hasImage !== false && isAuthenticAvatarUrl(clerkUser.imageUrl))
             ? clerkUser.imageUrl
@@ -268,60 +467,183 @@ const ClerkAuthBridge = ({ children }) => {
         };
 
         const res = await authAPI.clerkSync(syncPayload);
+        if (!isCurrentSyncOperation()) return;
 
-        if (isMounted && res?.data?.user) {
-          syncedClerkIdRef.current = clerkUser.id;
-          setSettledClerkId(clerkUser.id);
+        if (isValidUserPayload(res?.data?.user)) {
+          rejectedTokensRef.current.delete(token);
+          rejectedSyncRef.current = { clerkId: null, token: null };
+          setStoredToken(token);
+          syncedClerkIdRef.current = capturedClerkId;
+          setSettledClerkId(capturedClerkId);
+          setAuthError(null);
           setDjangoUser(res.data.user);
           await applyUserSession(res.data.user);
+        } else {
+          console.error('[KEYFLOW Clerk] Invalid /api/auth/clerk-sync/ response: missing user payload.');
+          await recordServerFailure('Unable to verify account profile from server response.');
         }
       } catch (err) {
-        console.warn('[KEYFLOW Clerk] User sync notice, falling back to /api/auth/me/:', err?.response?.data || err?.message);
-        try {
-          const freshToken = (await getTokenRef.current?.()) || getStoredToken();
-          const meHeaders = freshToken ? { Authorization: `Bearer ${freshToken}` } : {};
-          const meRes = await authAPI.me({ headers: meHeaders });
-          if (isMounted && meRes?.data) {
-            syncedClerkIdRef.current = clerkUser.id;
-            setSettledClerkId(clerkUser.id);
-            setDjangoUser(meRes.data);
-            await applyUserSession(meRes.data);
+        if (!isCurrentSyncOperation()) return;
+        clearStoredToken();
+
+        if (isAuthRejectionError(err)) {
+          if (token) {
+            if (rejectedTokensRef.current.size >= 10) rejectedTokensRef.current.clear();
+            rejectedTokensRef.current.add(token);
           }
-        } catch {
-          // If the backend is temporarily offline or unreachable, build a graceful fallback
-          // user from clerkUser so the authenticated user isn't immediately ejected into a redirect loop
-          if (isMounted && clerkUser) {
-            const fallbackUser = {
-              id: clerkUser.id,
-              email: clerkUser.primaryEmailAddress?.emailAddress || '',
-              username:
-                clerkUser.username ||
-                (clerkUser.primaryEmailAddress?.emailAddress
-                  ? clerkUser.primaryEmailAddress.emailAddress.split('@')[0]
-                  : 'typist'),
-              clerk_id: clerkUser.id,
-              is_email_verified: Boolean(
-                clerkUser.primaryEmailAddress?.verification?.status === 'verified'
-              ),
-              profile: {
-                display_name:
-                  clerkUser.fullName || clerkUser.firstName || clerkUser.username || 'Typist',
-                avatar_url: (clerkUser.hasImage !== false && isAuthenticAvatarUrl(clerkUser.imageUrl))
-                  ? clerkUser.imageUrl
-                  : '',
-              },
-              preferences: {},
-              is_offline_fallback: true,
-              isOfflineFallback: true,
-            };
-            syncedClerkIdRef.current = clerkUser.id;
-            setSettledClerkId(clerkUser.id);
-            setDjangoUser(fallbackUser);
-            await applyUserSession(fallbackUser);
+
+          const detail = err?.response?.data?.detail || '';
+          const isBackendPermanentRevocation = isExplicitPermanentRevocationError(err);
+
+          if (isBackendPermanentRevocation) {
+            console.warn('[KEYFLOW Clerk] Backend reported permanently revoked Clerk identity.');
+            await finalizeRejectedSession(token, detail);
+            return;
+          }
+
+          let freshToken = null;
+          let tokenRefreshError = null;
+          try {
+            freshToken = await getTokenRef.current?.({ skipCache: true });
+          } catch (refreshErr) {
+            tokenRefreshError = refreshErr;
+          }
+          if (!isCurrentSyncOperation()) return;
+
+          if (tokenRefreshError) {
+            if (isExplicitPermanentRevocationError(tokenRefreshError)) {
+              console.warn('[KEYFLOW Clerk] Token refresh confirmed permanent session revocation.');
+              await finalizeRejectedSession(
+                token,
+                tokenRefreshError?.message || detail || 'Your authentication session has been revoked.'
+              );
+              return;
+            }
+            console.warn(
+              '[KEYFLOW Clerk] Temporary token refresh failure after 401; preserving Clerk session for manual retry:',
+              tokenRefreshError?.message || tokenRefreshError
+            );
+            await recordServerFailure(
+              tokenRefreshError?.message ||
+                'Temporary error refreshing authentication session. Please retry.',
+              { markTokenRejected: token }
+            );
+            return;
+          }
+
+          const canTryFreshToken = Boolean(
+            freshToken &&
+            freshToken !== token &&
+            !rejectedTokensRef.current.has(freshToken)
+          );
+
+          if (!canTryFreshToken) {
+            console.warn(
+              '[KEYFLOW Clerk] Rejected JWT on clerk-sync with no distinct fresh token; signing out rejected session.'
+            );
+            await finalizeRejectedSession(token, detail);
+            return;
+          }
+
+          if (!hasAttemptedMeFallback) {
+            hasAttemptedMeFallback = true;
+            try {
+              const meRes = await authAPI.me({
+                headers: { Authorization: `Bearer ${freshToken}` },
+              });
+              if (!isCurrentSyncOperation()) return;
+              if (isValidUserPayload(meRes?.data)) {
+                rejectedTokensRef.current.delete(freshToken);
+                rejectedSyncRef.current = { clerkId: null, token: null };
+                setStoredToken(freshToken);
+                syncedClerkIdRef.current = capturedClerkId;
+                setSettledClerkId(capturedClerkId);
+                setAuthError(null);
+                setDjangoUser(meRes.data);
+                await applyUserSession(meRes.data);
+              } else {
+                console.error('[KEYFLOW Clerk] Invalid /api/auth/me/ response after token refresh: missing user payload.');
+                await recordServerFailure('Unable to verify account profile from server response.');
+              }
+            } catch (meErr) {
+              if (!isCurrentSyncOperation()) return;
+              if (isAuthRejectionError(meErr)) {
+                await finalizeRejectedSession(freshToken, meErr?.response?.data?.detail);
+              } else if (isNetworkOrUnavailableError(meErr)) {
+                await buildOfflineFallbackSession();
+              } else {
+                console.error(
+                  '[KEYFLOW Clerk] /api/auth/me/ failed with server error after token refresh:',
+                  meErr?.response?.status,
+                  meErr?.response?.data || meErr?.message
+                );
+                await recordServerFailure(meErr?.response?.data?.detail);
+              }
+            }
+          }
+          return;
+        }
+
+        const isSyncNetworkOutage = isNetworkOrUnavailableError(err);
+        if (isSyncNetworkOutage) {
+          console.warn('[KEYFLOW Clerk] User sync notice, trying /api/auth/me/:', err?.message);
+        } else {
+          console.error(
+            '[KEYFLOW Clerk] User sync failed with server error:',
+            err?.response?.status,
+            err?.response?.data || err?.message
+          );
+        }
+
+        if (!hasAttemptedMeFallback && token) {
+          hasAttemptedMeFallback = true;
+          try {
+            const meRes = await authAPI.me({
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (!isCurrentSyncOperation()) return;
+            if (isValidUserPayload(meRes?.data)) {
+              rejectedSyncRef.current = { clerkId: null, token: null };
+              setStoredToken(token);
+              syncedClerkIdRef.current = capturedClerkId;
+              setSettledClerkId(capturedClerkId);
+              setAuthError(null);
+              setDjangoUser(meRes.data);
+              await applyUserSession(meRes.data);
+              return;
+            }
+            console.error('[KEYFLOW Clerk] Invalid fallback /api/auth/me/ response: missing user payload.');
+            await recordServerFailure('Unable to verify account profile from server response.');
+            return;
+          } catch (meErr) {
+            if (!isCurrentSyncOperation()) return;
+            if (isAuthRejectionError(meErr)) {
+              await finalizeRejectedSession(token, meErr?.response?.data?.detail);
+              return;
+            }
+            if (isSyncNetworkOutage && isNetworkOrUnavailableError(meErr)) {
+              await buildOfflineFallbackSession();
+              return;
+            }
+            console.error(
+              '[KEYFLOW Clerk] Fallback /api/auth/me/ failed with server error:',
+              meErr?.response?.status,
+              meErr?.response?.data || meErr?.message
+            );
+            await recordServerFailure(
+              meErr?.response?.data?.detail || err?.response?.data?.detail
+            );
+            return;
           }
         }
+
+        if (isSyncNetworkOutage) {
+          await buildOfflineFallbackSession();
+        } else {
+          await recordServerFailure(err?.response?.data?.detail);
+        }
       } finally {
-        if (isMounted) {
+        if (isMounted && syncGenerationRef.current === syncAttemptId) {
           setIsSyncing(false);
         }
       }
@@ -331,11 +653,17 @@ const ClerkAuthBridge = ({ children }) => {
 
     return () => {
       isMounted = false;
+      if (activeClerkUserIdRef.current === capturedClerkId) {
+        activeClerkUserIdRef.current = null;
+      }
     };
-  }, [isLoaded, isSignedIn, clerkUser?.id, getToken]);
+  }, [isLoaded, isSignedIn, clerkUser?.id, getToken, syncRetryNonce]);
 
   const logout = useCallback(async () => {
     const activeClerk = clerkRef.current;
+    syncGenerationRef.current += 1;
+    activeClerkUserIdRef.current = null;
+    lastSyncClerkIdRef.current = null;
     setIsSigningOut(true);
     try {
       localStorage.removeItem('keyflow_current_user_id');
@@ -350,7 +678,11 @@ const ClerkAuthBridge = ({ children }) => {
       window.dispatchEvent(new CustomEvent('keyflow-telemetry-updated'));
     }
     setDjangoUser(null);
+    setIsSyncing(false);
     syncedClerkIdRef.current = null;
+    rejectedSyncRef.current = { clerkId: null, token: null };
+    rejectedTokensRef.current.clear();
+    setAuthError(null);
     setSettledClerkId(null);
 
     try {
@@ -375,6 +707,17 @@ const ClerkAuthBridge = ({ children }) => {
     } catch {
       return null;
     }
+  }, []);
+
+  const retryAuthSync = useCallback(() => {
+    syncGenerationRef.current += 1;
+    rejectedSyncRef.current = { clerkId: null, token: null };
+    rejectedTokensRef.current.clear();
+    syncedClerkIdRef.current = null;
+    setDjangoUser(null);
+    setAuthError(null);
+    setSettledClerkId(null);
+    setSyncRetryNonce((n) => n + 1);
   }, []);
 
   const stableGetToken = useCallback(async (...args) => {
@@ -405,6 +748,9 @@ const ClerkAuthBridge = ({ children }) => {
       }
     }
     // 2. Clear any stored tokens or cached user IDs to prevent cross-account contamination
+    syncGenerationRef.current += 1;
+    activeClerkUserIdRef.current = null;
+    lastSyncClerkIdRef.current = null;
     clearStoredToken();
     try {
       localStorage.removeItem('keyflow_current_user_id');
@@ -413,6 +759,9 @@ const ClerkAuthBridge = ({ children }) => {
     setArcadeStorageUser(null);
     setDjangoUser(null);
     syncedClerkIdRef.current = null;
+    rejectedSyncRef.current = { clerkId: null, token: null };
+    rejectedTokensRef.current.clear();
+    setAuthError(null);
     setSettledClerkId(null);
 
     // 3. Resolve live authentication resource, waiting for Clerk readiness if initialization is in progress
@@ -428,7 +777,7 @@ const ClerkAuthBridge = ({ children }) => {
     throw new Error('Authentication service is still initializing. Please wait a moment and try again.');
   }, []);
 
-  const isLoading = !isLoaded || effectiveIsSyncing;
+  const isLoading = (!isLoaded && !isClerkFailed) || effectiveIsSyncing;
 
   const value = useMemo(
     () => ({
@@ -438,12 +787,14 @@ const ClerkAuthBridge = ({ children }) => {
       isLoading,
       isSyncing: effectiveIsSyncing,
       isSigningOut,
+      authError,
       isClerkConfigured: true,
       isAuthReady,
       isLoaded,
       getToken: stableGetToken,
       logout,
       refreshUser,
+      retryAuthSync,
       login,
       register,
       loginWithGoogle,
@@ -455,11 +806,13 @@ const ClerkAuthBridge = ({ children }) => {
       isLoading,
       effectiveIsSyncing,
       isSigningOut,
+      authError,
       isAuthReady,
       isLoaded,
       stableGetToken,
       logout,
       refreshUser,
+      retryAuthSync,
       login,
       register,
       loginWithGoogle,
@@ -473,14 +826,32 @@ const ClerkAuthBridge = ({ children }) => {
  * Fallback Consumer when Clerk is not configured.
  * Preserves app functionality and diagnostics without throwing.
  */
-const FallbackAuthBridge = ({ children }) => {
+const shouldValidateFallbackToken = (token, reportedClerkConfigured) => {
+  if (!token) return false;
+  // In Clerk-deferred mode (guest route / dev_preview), never send or clear a Clerk JWT via Knox fallback.
+  if (reportedClerkConfigured && isJwtFormatToken(token)) {
+    return false;
+  }
+  return true;
+};
+
+const FallbackAuthBridge = ({
+  children,
+  reportedClerkConfigured = false,
+  onActivateClerk = null,
+}) => {
   const [user, setUser] = useState(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(() =>
+    shouldValidateFallbackToken(getStoredToken(), reportedClerkConfigured)
+  );
   const [isSigningOut, setIsSigningOut] = useState(false);
 
   useEffect(() => {
     const token = getStoredToken();
-    if (!token) return;
+    if (!shouldValidateFallbackToken(token, reportedClerkConfigured)) {
+      setIsLoading(false);
+      return;
+    }
 
     let isMounted = true;
     setIsLoading(true);
@@ -502,7 +873,7 @@ const FallbackAuthBridge = ({ children }) => {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [reportedClerkConfigured]);
 
   const logout = useCallback(async () => {
     setIsSigningOut(true);
@@ -523,6 +894,9 @@ const FallbackAuthBridge = ({ children }) => {
   }, []);
 
   const refreshUser = useCallback(async () => {
+    if (reportedClerkConfigured && isJwtFormatToken(getStoredToken())) {
+      return null;
+    }
     try {
       const res = await authAPI.me();
       setUser(res.data);
@@ -531,33 +905,52 @@ const FallbackAuthBridge = ({ children }) => {
     } catch {
       return null;
     }
-  }, []);
+  }, [reportedClerkConfigured]);
 
-  const getToken = useCallback(async () => getStoredToken(), []);
+  const getToken = useCallback(async () => {
+    if (reportedClerkConfigured && !user) {
+      return null;
+    }
+    return getStoredToken();
+  }, [reportedClerkConfigured, user]);
 
   const login = useCallback(async ({ email, password }) => {
+    if (reportedClerkConfigured && typeof onActivateClerk === 'function') {
+      onActivateClerk();
+      throw new Error('Authentication runtime is initializing. Please retry.');
+    }
     const res = await authAPI.login({ email, password });
     setStoredToken(res.data.token);
     setUser(res.data.user);
     await applyUserSession(res.data.user);
     return res.data.user;
-  }, []);
+  }, [reportedClerkConfigured, onActivateClerk]);
 
   const register = useCallback(async (payload) => {
+    if (reportedClerkConfigured && typeof onActivateClerk === 'function') {
+      onActivateClerk();
+      throw new Error('Authentication runtime is initializing. Please retry.');
+    }
     const res = await authAPI.register(payload);
     setStoredToken(res.data.token);
     setUser(res.data.user);
     await applyUserSession(res.data.user);
     return res.data.user;
-  }, []);
+  }, [reportedClerkConfigured, onActivateClerk]);
 
   const loginWithGoogle = useCallback(async (payload) => {
+    if (reportedClerkConfigured && typeof onActivateClerk === 'function') {
+      onActivateClerk();
+      return;
+    }
     const res = await authAPI.googleLogin(payload);
     setStoredToken(res.data.token);
     setUser(res.data.user);
     await applyUserSession(res.data.user);
     return res.data.user;
-  }, []);
+  }, [reportedClerkConfigured, onActivateClerk]);
+
+  const retryAuthSync = useCallback(async () => null, []);
 
   const isAuthenticated = Boolean(user);
 
@@ -569,17 +962,19 @@ const FallbackAuthBridge = ({ children }) => {
       isLoading,
       isSyncing: isLoading,
       isSigningOut,
-      isClerkConfigured: false,
+      authError: null,
+      isClerkConfigured: Boolean(reportedClerkConfigured),
       isAuthReady: !isLoading,
       isLoaded: !isLoading,
       getToken,
       logout,
       refreshUser,
+      retryAuthSync,
       login,
       register,
       loginWithGoogle,
     }),
-    [user, isAuthenticated, isLoading, isSigningOut, getToken, logout, refreshUser, login, register, loginWithGoogle]
+    [user, isAuthenticated, isLoading, isSigningOut, reportedClerkConfigured, getToken, logout, refreshUser, retryAuthSync, login, register, loginWithGoogle]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -587,12 +982,24 @@ const FallbackAuthBridge = ({ children }) => {
 
 /**
  * Root AuthProvider.
- * Conditionally delegates to ClerkAuthBridge if isClerkConfigured is true,
- * otherwise safely uses FallbackAuthBridge.
+ * Conditionally delegates to ClerkAuthBridge if Clerk is both configured and active
+ * for the current session/route, otherwise safely uses FallbackAuthBridge.
  */
-export const AuthProvider = ({ children, isClerkConfigured = true }) => {
-  if (isClerkConfigured) {
+export const AuthProvider = ({
+  children,
+  isClerkConfigured = true,
+  isClerkActive = isClerkConfigured,
+  onActivateClerk = null,
+}) => {
+  if (isClerkConfigured && isClerkActive) {
     return <ClerkAuthBridge>{children}</ClerkAuthBridge>;
   }
-  return <FallbackAuthBridge>{children}</FallbackAuthBridge>;
+  return (
+    <FallbackAuthBridge
+      reportedClerkConfigured={isClerkConfigured}
+      onActivateClerk={onActivateClerk}
+    >
+      {children}
+    </FallbackAuthBridge>
+  );
 };
