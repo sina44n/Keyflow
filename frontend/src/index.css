@@ -1517,6 +1517,7 @@ video.decorative-video::-internal-media-controls-download-button {
 .char-incorrect { color: var(--typing-incorrect); text-decoration: underline; background-color: color-mix(in srgb, var(--typing-incorrect) 15%, transparent); border-radius: 2px; }
 .char-current   { color: var(--text-primary); border-bottom: 2px solid var(--typing-caret); animation: caretPulse 1s ease-in-out infinite; }
 .char-untyped   { color: var(--typing-untyped); }
+.typing-char[data-char-status="current"] { color: var(--text-primary); }
 
 @keyframes caretPulse {
   0%, 100% { border-bottom-color: var(--typing-caret); }
@@ -1785,4 +1786,46 @@ video.decorative-video::-internal-media-controls-download-button {
 [data-reduced-motion="true"] .stickman-sf-0,
 .reduced-motion .stickman-sf-0 {
   opacity: 1 !important;
+}
+
+/* Homepage Hero Typing Prompt Caret (Zero DOM Node Churn) */
+[data-hero-typing="true"] .typing-char {
+  position: relative;
+}
+
+[data-hero-typing="true"] .char-current {
+  border-bottom-color: transparent;
+}
+
+[data-hero-typing="true"] .char-current::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 0.12em;
+  bottom: 0.12em;
+  width: 2px;
+  border-radius: 9999px;
+  background-color: var(--hero-caret-color, var(--accent));
+}
+
+[data-hero-metrics="true"] {
+  contain: layout style;
+}
+
+@media (min-width: 1024px) {
+  .hero-floating-platform {
+    transform: perspective(1550px) rotateX(5.2deg) rotateY(1.2deg) rotateZ(0.55deg) skewX(-3.6deg);
+    transform-origin: 50% 48%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-floating-platform {
+    transform: none !important;
+  }
+}
+
+[data-reduced-motion="true"] .hero-floating-platform,
+.reduced-motion .hero-floating-platform {
+  transform: none !important;
 }
