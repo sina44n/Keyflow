@@ -196,4 +196,69 @@ describe('KEYFLOW — Clerk Authentication Frontend Architecture & Contracts', (
     assert.ok(templateContent.includes('#F95700'), 'Template must feature KEYFLOW brand accent color');
     assert.ok(templateContent.includes('Security notice'), 'Template must include security advisory');
   });
+
+  it('ClerkPasswordReset resolves clerk.client.signIn + clerk.loaded/isAuthReady (Clerk v6 compatible) and /login exposes Forgot Password link', () => {
+    const authPagePath = path.resolve(__dirname, '../pages/AuthPage.jsx');
+    const authPageContent = fs.readFileSync(authPagePath, 'utf-8');
+
+    assert.ok(
+      authPageContent.includes('clerk?.client?.signIn || signInHook?.signIn'),
+      'ClerkPasswordReset must resolve classic SignInResource via clerk.client.signIn fallback for @clerk/react v6'
+    );
+    assert.ok(
+      authPageContent.includes('isAuthReady || clerk?.loaded || signInHook?.isLoaded'),
+      'ClerkPasswordReset must not fail permanently when v6 useSignIn() omits isLoaded'
+    );
+    assert.ok(
+      authPageContent.includes('clerk?.setActive || signInHook?.setActive'),
+      'ClerkPasswordReset must resolve setActive from clerk when v6 useSignIn() omits setActive'
+    );
+
+    const clerkBranchStart = authPageContent.indexOf('{isClerkConfigured ? (');
+    const clerkBranchEnd = authPageContent.indexOf('Fallback Native Authentication Form Branch', clerkBranchStart);
+    const clerkBranchContent = authPageContent.slice(clerkBranchStart, clerkBranchEnd);
+    assert.ok(
+      clerkBranchContent.includes('to="/forgot-password"'),
+      'Clerk /login view must provide direct Forgot Password link before step-2 prompt'
+    );
+  });
+
+  it('handles missing VITE_CLERK_PUBLISHABLE_KEY safely across boot policy and production error messages', async () => {
+    const { getClerkEnvironmentStatus } = await import('../utils/clerkEnv.js');
+    const { shouldActivateClerkOnBoot } = await import('../utils/clerkBootPolicy.js');
+
+    const status = getClerkEnvironmentStatus('', { PROD: true, DEV: false });
+    assert.strictEqual(status.isConfigured, false);
+    assert.strictEqual(status.instanceType, 'unconfigured');
+    assert.strictEqual(
+      shouldActivateClerkOnBoot({ isClerkConfigured: false, pathname: '/login' }),
+      false
+    );
+
+    const authPagePath = path.resolve(__dirname, '../pages/AuthPage.jsx');
+    const authPageContent = fs.readFileSync(authPagePath, 'utf-8');
+    assert.ok(
+      authPageContent.includes('authentication environment configuration (VITE_CLERK_PUBLISHABLE_KEY) is missing'),
+      'Production unconfigured fallback must report hosting env issue without instructing users to edit frontend/.env.local'
+    );
+  });
+
+  it('un-ignores frontend/public/media login videos in root .gitignore while preserving /media/ and backend/media/ ignores', () => {
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const gitignoreContent = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf-8');
+    const lines = gitignoreContent.split(/\r?\n/).map((l) => l.trim());
+
+    assert.ok(!lines.includes('media/'), 'Root .gitignore must NOT contain unanchored media/ rule hiding frontend/public/media');
+    assert.ok(lines.includes('/media/'), 'Root .gitignore must anchor root /media/ rule');
+    assert.ok(lines.includes('backend/media/'), 'Root .gitignore must keep backend/media/ ignored');
+
+    const greetingPath = path.resolve(__dirname, '../../public/media/greeting.mp4');
+    const idlePath = path.resolve(__dirname, '../../public/media/idle.mp4');
+    assert.ok(fs.existsSync(greetingPath), 'frontend/public/media/greeting.mp4 must exist');
+    assert.ok(fs.existsSync(idlePath), 'frontend/public/media/idle.mp4 must exist');
+
+    const videoComp = fs.readFileSync(path.resolve(__dirname, '../components/auth/LoginCharacterVideo.jsx'), 'utf-8');
+    assert.ok(videoComp.includes('src="/media/greeting.mp4"'));
+    assert.ok(videoComp.includes('src="/media/idle.mp4"'));
+  });
 });

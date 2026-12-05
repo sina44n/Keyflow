@@ -16,7 +16,11 @@ __pycache__/
 *.sqlite3
 backend/db.sqlite3
 backend/staticfiles/
-media/
+/media/
+backend/media/
+frontend/public/media/reference.mp4
+frontend/public/media/video_a.mp4
+frontend/public/media/video_b.mp4
 backend/backups/
 scratch/
 *.backup*

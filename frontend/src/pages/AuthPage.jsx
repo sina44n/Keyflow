@@ -21,7 +21,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate, useLocation, useParams } from 'react-router-dom';
 import { SignIn, SignUp } from '@clerk/react';
-import { useSignIn } from '@clerk/react';
+import { useClerk, useSignIn } from '@clerk/react';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/I18nContext';
 import { authAPI } from '../utils/api';
@@ -130,7 +130,14 @@ export const clerkAppearance = {
  * Clerk Password Reset Component
  */
 export const ClerkPasswordReset = ({ destination, onBackToLogin }) => {
-  const { isLoaded, signIn, setActive } = useSignIn();
+  const { isAuthReady } = useAuth();
+  const clerk = useClerk();
+  const signInHook = useSignIn();
+  const activeSignIn = clerk?.client?.signIn || signInHook?.signIn;
+  const isSignInReady = Boolean(
+    activeSignIn && (isAuthReady || clerk?.loaded || signInHook?.isLoaded)
+  );
+  const activateSession = clerk?.setActive || signInHook?.setActive;
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
@@ -151,12 +158,12 @@ export const ClerkPasswordReset = ({ destination, onBackToLogin }) => {
     setIsSubmitting(true);
 
     try {
-      if (!isLoaded || !signIn) {
+      if (!isSignInReady || !activeSignIn) {
         setErrorMessage('Authentication service is still initializing. Please wait a moment.');
         return;
       }
 
-      await signIn.create({
+      await activeSignIn.create({
         strategy: 'reset_password_email_code',
         identifier: email.trim(),
       });
@@ -201,12 +208,12 @@ export const ClerkPasswordReset = ({ destination, onBackToLogin }) => {
     setIsSubmitting(true);
 
     try {
-      if (!isLoaded || !signIn) {
+      if (!isSignInReady || !activeSignIn) {
         setErrorMessage('Authentication service is still initializing. Please try again.');
         return;
       }
 
-      const result = await signIn.attemptFirstFactor({
+      const result = await activeSignIn.attemptFirstFactor({
         strategy: 'reset_password_email_code',
         code: code.trim(),
         password,
@@ -214,7 +221,9 @@ export const ClerkPasswordReset = ({ destination, onBackToLogin }) => {
 
       if (result.status === 'complete') {
         setSuccessMessage('Password reset successfully! Redirecting...');
-        await setActive({ session: result.createdSessionId });
+        if (result.createdSessionId && typeof activateSession === 'function') {
+          await activateSession({ session: result.createdSessionId });
+        }
         setTimeout(() => {
           navigate(destination || '/', { replace: true });
         }, 1200);
@@ -580,8 +589,11 @@ export const AuthPage = ({ mode = 'login' }) => {
         return;
       }
 
+      const isProdBuild = typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
       setErrorMessage(
-        'Clerk authentication is not configured. Please add VITE_CLERK_PUBLISHABLE_KEY to frontend/.env.local (or your environment) to activate Google Sign-In.'
+        isProdBuild
+          ? 'Google Sign-In is currently unavailable because authentication environment configuration (VITE_CLERK_PUBLISHABLE_KEY) is missing for this deployment.'
+          : 'Clerk authentication is not configured. Please add VITE_CLERK_PUBLISHABLE_KEY to frontend/.env.local (or your environment) to activate Google Sign-In.'
       );
     } catch (err) {
       setErrorMessage(err.message || 'Google authentication could not be completed.');
@@ -703,13 +715,23 @@ export const AuthPage = ({ mode = 'login' }) => {
 
                 {/* Email/Password Fields via Clerk SignIn / SignUp */}
                 {isLogin && (
-                  <SignIn
-                    routing="path"
-                    path="/login"
-                    signUpUrl="/register"
-                    fallbackRedirectUrl={destination}
-                    appearance={clerkAppearance}
-                  />
+                  <>
+                    <SignIn
+                      routing="path"
+                      path="/login"
+                      signUpUrl="/register"
+                      fallbackRedirectUrl={destination}
+                      appearance={clerkAppearance}
+                    />
+                    <div className="mt-3 text-right">
+                      <Link
+                        to="/forgot-password"
+                        className="text-xs font-semibold text-gray-600 hover:text-black hover:underline transition-colors"
+                      >
+                        Forgot Password?
+                      </Link>
+                    </div>
+                  </>
                 )}
 
                 {isRegister && (
